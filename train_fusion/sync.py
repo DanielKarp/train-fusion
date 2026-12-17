@@ -1,18 +1,27 @@
-"""`just sync`: download what's new in the GCS archive into data/rt and data/gtfs.
+"""`just sync`: download what's new in the GCS archive into rt/ and gtfs/ of the shared data
+directory (paths.SHARED, ~/data/train-fusion), which every checkout and worktree reads.
 
 Archive objects are never changed once written (see fetchers/archive.py), so syncing is just
 downloading the names we don't have yet. A service date that ended long enough ago that
 nothing more can arrive for it (FINAL_AFTER_DAYS) gets a `.final` marker once complete
 and is never listed again, so a sync only lists the last couple of days plus gtfs/.
 
+`--last-days N` lists only the service dates among the N days ending today (gtfs/ is still
+synced whole: it's small, and a recent date can need an older feed).
+
+Two syncs into one directory (from two worktrees, say) take turns: the second waits for the
+first (.sync.lock).
+
 Auth: `gcloud auth application-default login` once.
 """
 from __future__ import annotations
 
 import argparse
+import fcntl
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -65,13 +74,33 @@ def download(client_factory, bucket_name: str, names: list[str], dest: Path, wor
             pass
 
 
+@contextmanager
+def locked(dest: Path):
+    """Hold dest/.sync.lock, waiting for another sync into dest to finish first."""
+    dest.mkdir(parents=True, exist_ok=True)
+    with (dest / ".sync.lock").open("w") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"another sync into {dest} is running; waiting for it")
+            fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+
+
 def is_final(day: str, today: str) -> bool:
     return date.fromisoformat(day) <= date.fromisoformat(today) - timedelta(days=FINAL_AFTER_DAYS)
 
 
-def sync(bucket_name: str = paths.ARCHIVE_BUCKET, data: Path = paths.DATA, client=None) -> dict:
-    """List what's new (every unfinished date, plus gtfs/), download it all, then mark the
-    dates that can't get new objects anymore as final. Returns {date or "gtfs": count}."""
+def sync(bucket_name: str = paths.ARCHIVE_BUCKET, data: Path = paths.SHARED, client=None,
+         last_days: int | None = None) -> dict:
+    """List what's new (every unfinished date, or only those among the `last_days` days ending
+    today, plus gtfs/), download it all, then mark the dates that can't get new objects anymore
+    as final. Returns {date or "gtfs": count}."""
+    with locked(data):
+        return _sync(bucket_name, data, client, last_days)
+
+
+def _sync(bucket_name: str, data: Path, client, last_days: int | None) -> dict:
     if client is None:
         from google.cloud import storage
         client_factory = storage.Client
@@ -79,10 +108,12 @@ def sync(bucket_name: str = paths.ARCHIVE_BUCKET, data: Path = paths.DATA, clien
         client_factory = lambda: client  # noqa: E731  (tests)
     bucket = client_factory().bucket(bucket_name)
     today = service_date(time.time())
+    first = (None if last_days is None
+             else (date.fromisoformat(today) - timedelta(days=last_days - 1)).isoformat())
     todo, got, newest, finals = [], {}, None, []
     for day in remote_dates(bucket):
         d = data / "rt" / day
-        if (d / MARKER).exists():
+        if (first is not None and day < first) or (d / MARKER).exists():
             continue
         names, t = missing(bucket, f"rt/{day}/", data)
         todo += names
@@ -112,7 +143,11 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(prog="just sync", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--bucket", default=paths.ARCHIVE_BUCKET)
+    ap.add_argument("--last-days", type=int, metavar="N",
+                    help="only the service dates among the N days ending today (gtfs/ is always synced)")
     a = ap.parse_args()
+    if a.last_days is not None and a.last_days < 1:
+        ap.error("--last-days must be at least 1")
     t0 = time.time()
-    got = sync(a.bucket)
+    got = sync(a.bucket, last_days=a.last_days)
     print(f"sync from gs://{a.bucket}: {got or 'nothing new'} in {time.time() - t0:.1f}s")

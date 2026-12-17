@@ -4,8 +4,24 @@
       everything that can be precomputed already precomputed (transition matrix, level
       means per state, table lookups per speed, filter coefficients, FFT windows, bin
       lists), plus the track model for the station layer. Checked in: the app bundles it.
+  ios/TrainRecorder/gtfs.json                 the newest static GTFS feed in the shared data
+      directory, cut down to what the station layer's stop patterns need
+      (model/patterns.py) and the app's guess at the trip: each trip's name, service,
+      route, and stations (as indices into the track's stations) with their scheduled
+      times, and the service calendar. Checked in: the app bundles
+      it, and without it (or on a day the feed has no trips) uses only the all-stations
+      fallback.
   data/phone-sensor-fusion/app/<id>.ref.json  per-second features of each recording as
-      this pipeline computes them, to check the app's port against (app/compare.py).
+      this pipeline computes them, and what its online model believes (the filter, the
+      acceleration's tracker, the stops and the causal station layer), to check the app's
+      port against (app/compare.py). The beliefs three times:
+        "full"    as the pipeline has them;
+        "causal"  without the gyro's own yaw rate (features/motion.py yaw_rate), the one
+                  thing in them that looks ahead (a resting stretch's vertical and bias
+                  are taken over the whole stretch): the app, run the same way (launch
+                  argument -causal), should agree with this throughout;
+        "exact"   without the along-track acceleration, yaw and heading (-exact): the
+                  filter and the station layer on distances alone.
 
 The app re-implements the feature extraction and the forward filter in Swift; nothing is
 shared with this code except this file's output. The app is experimental: its format may
@@ -14,18 +30,21 @@ change freely, and nothing has to stay compatible.
     python -m app.export
 """
 
+import dataclasses
 import json
 
 import numpy as np
 from scipy import signal
 
 from common import paths
-from features import comb, frames, phone_state
-from labels.frames import CLOSE_CHIME, OPEN_CHIME
+from common.recording import Recording
+from features import comb, frames, motion, phone_state
+from labels.frames import CLOSE_CHIME, OPEN, OPEN_CHIME
 from maps import track as trackmod
-from model import emissions, fit, states, stations
+from model import along, emissions, fit, infer, patterns, states, stations
 
 OUT = paths.REPO / "ios" / "TrainRecorder" / "model.json"
+GTFS_OUT = paths.REPO / "ios" / "TrainRecorder" / "gtfs.json"
 N_ST, N_V = states.N_STOPPED, states.N_V
 
 
@@ -33,12 +52,18 @@ def r(x, nd=5):
     return np.round(np.asarray(x, dtype=float), nd).tolist()
 
 
+def sig(x, digits=9):
+    return float(f"{float(x):.{digits}g}")
+
+
 def level(q):
+    """Per state, the expected level (each stopped mode its own, where fitted so); and for
+    a level with an AR(1) residual (rumble), its coefficient, innovation sd and weight."""
     if not q:
         return None
-    knots, mean = np.asarray(q["knots"]), np.asarray(q["mean"])
-    mu = np.r_[np.full(N_ST, mean[0]), np.interp(states.V_MOVING, knots[1:], mean[1:])]
-    return {"mu": r(mu, 3), "sd": q["sd"], "weight": q["weight"]}
+    out = {"mu": r(emissions.level_mu(q), 3), "sd": q["sd"], "weight": q["weight"]}
+    out.update({k: q[k] for k in ("ar_phi", "ar_sd", "ar_weight") if k in q})
+    return out
 
 
 def comb_tables(p, f, pooled):
@@ -54,7 +79,64 @@ def comb_tables(p, f, pooled):
         idx[(idx < 1) | (idx >= len(f))] = -1
         extra = int(np.ceil(ratio * states.DV / (2 * df))) - pooled
         out.append({"ratio": ratio, "bin": idx.tolist(), "band": band.tolist(), "table": r(table, 3), "extra": max(extra, 0)})
-    return {"partials": out, "z_edges": comb.Z_EDGES.tolist()}
+    res = {"partials": out, "z_edges": comb.Z_EDGES.tolist()}
+    if p.get("joints"):
+        joints_out = []
+        for j in p["joints"]:
+            r1, r2 = j["r1"], j["r2"]
+            idx1 = np.round(r1 * states.V_MOVING / df).astype(int)
+            idx2 = np.round(r2 * states.V_MOVING / df).astype(int)
+            idx1[(idx1 < 1) | (idx1 >= len(f))] = -1
+            idx2[(idx2 < 1) | (idx2 >= len(f))] = -1
+            e1 = max(int(np.ceil(r1 * states.DV / (2 * df))) - pooled, 0)
+            e2 = max(int(np.ceil(r2 * states.DV / (2 * df))) - pooled, 0)
+            joints_out.append({
+                "r1": r1, "r2": r2,
+                "bin1": idx1.tolist(), "bin2": idx2.tolist(),
+                "band": band.tolist(), "z_edges": j["z_edges"],
+                "table": r(j["llr"], 3), "extra1": e1, "extra2": e2,
+            })
+        res["joints"] = joints_out
+    return res
+
+
+def steady(key):
+    window, gap, stat = comb.BACKGROUND[key]
+    return {"window": window, "gap": gap, "percentile": None if stat == "mean" else float(stat.removeprefix("p"))}
+
+
+def top(p, k=4):
+    """[n, 2] probabilities -> the k largest as [station, direction, p]."""
+    order = np.argsort(-p, axis=None)[:k]
+    return [[int(i // 2), int(i % 2), round(float(p.flat[i]), 5)] for i in order]
+
+
+def ride_patterns(rid):
+    """The stop patterns the station layer is given for a recording, as the pipeline has them."""
+    return patterns.for_time(float(Recording(rid).unix(0.0)))
+
+
+def beliefs(p, f, variant="full", res=None, pats=None):
+    """What the pipeline's online model believes about a recording: the filter, the
+    stops, and the station layer run causally. variant: see the top of this file. res: the
+    first layer's result for this variant, if already worked out ("full" and "causal"
+    share theirs). pats: the station layer's stop patterns (ride_patterns)."""
+    exact = variant == "exact"
+    if res is None:
+        res = infer.infer(p, f, use=tuple(u for u in emissions.ALL if not (exact and u == "accel")))
+    seen = res
+    if variant == "causal":  # no resting phone, as far as the station layer's yaw rate goes
+        seen = dataclasses.replace(res, phone=np.zeros_like(res.phone))
+    loc = stations.localise(seen, f, use=() if exact else stations.ALL, causal=True, patterns=pats)
+    out = {"v": r(res.v_filt, 3), "mode": r(res.mode_p_filt, 4), "stops": loc.t_stop.tolist(), "legs": r(loc.leg_m, 1),
+           "p_real": r(loc.p_real_filt, 4), "now": [top(x) for x in loc.now_filt],
+           "path": [] if loc.path is None else loc.path.tolist(), "path_dir": int(loc.path_dir),
+           "patterns": [q.name for q in loc.patterns], "pattern_p": r(loc.pattern_p_filt, 4)}
+    if res.live is not None:  # the acceleration's tracker (model/along.py Live), after each step
+        out["u"] = r(res.live.u, 4)
+        out["known"] = res.live.known.astype(int).tolist()
+        out["yaw_cross"] = [None if not np.isfinite(x) else round(float(x), 6) for x in res.yaw_cross_filt]
+    return out
 
 
 def chime_bins(f, fc, half=25.0, bg=(100.0, 400.0)):
@@ -62,31 +144,75 @@ def chime_bins(f, fc, half=25.0, bg=(100.0, 400.0)):
             "side": np.flatnonzero((np.abs(f - fc) >= bg[0]) & (np.abs(f - fc) <= bg[1])).tolist()}
 
 
+def export_gtfs():
+    """gtfs.json (see the top of this file) from the newest feed, if there is one."""
+    zips = patterns.all_zips()
+    if not zips:
+        print("no static GTFS feed in", paths.GTFS, "- not writing", GTFS_OUT.name)
+        return
+    feed = patterns._load_feed(zips[-1][1])
+    out = {
+        "note": "generated by phone-sensor-fusion/app/export.py from a static GTFS feed; do not edit",
+        "feed": zips[-1][1].name,
+        # in the feed's order (model/patterns.py names a pattern's routes in the order first seen)
+        "trips": [{"name": t.name, "service": t.service_id, "route": t.route_id, "start": t.t_start, "end": t.t_end,
+                   "direction": t.direction, "stops": list(t.stops), "times": list(t.times)} for t in feed.trips],
+        "calendar": [{"service": sid, "days": list(days), "start": start, "end": end} for sid, days, start, end in feed.calendar],
+        "calendar_dates": {day: [{"service": sid, "added": added} for sid, added in rows] for day, rows in feed.calendar_dates.items()},
+    }
+    GTFS_OUT.write_text(json.dumps(out, separators=(",", ":")))
+    print("wrote", GTFS_OUT, f"{GTFS_OUT.stat().st_size / 1e3:.0f} kB from", zips[-1][1].name)
+
+
 def main():
     p = json.loads((paths.PARAMS / "all.json").read_text())
     tr = trackmod.load()
-    A = emissions.transition(p)
+    # without the jump into the door-open chime from anywhere, which model/infer.py adds
+    # (p_reanchor) for a step into a second where that chime is heard
+    A = emissions.transition(p, reanchor=False)
     nz = np.argwhere(A > 0)
     f_chime = np.fft.rfftfreq(frames.CHIME_NWIN, 1 / frames.FS)
     f_tone = np.fft.rfftfreq(frames.TONE_NFFT, 1 / frames.FS)
     n_tone = int(np.sum(f_tone <= frames.TONE_FMAX))
     f_acc = np.fft.rfftfreq(frames.ACC_NFFT, 1 / frames.IMU_FS)
     wheel = {name: comb_tables(emissions.wheel_tables(p, name)[0], f_acc, frames.ACC_POOL_BINS) for name in ("resting", "held")}
-    heading = np.degrees(np.unwrap(np.radians(tr.heading)))
+    keys = list(tr.profiles)
+
+    def profile(key):
+        on = tr.profiles[key]
+        return {"section": on.section, "track": on.track, "station_s": r(tr.stands[key], 1),
+                "step": float(on.s[1] - on.s[0]), "curvature": r(on.curvature, 7),
+                "heading_south": r(np.degrees(np.unwrap(np.radians(on.heading))), 2)}
+
     model = {
         "note": "generated by phone-sensor-fusion/app/export.py from params/all.json; do not edit",
-        "n_stopped": N_ST, "n_v": N_V, "dv": states.DV, "v": r(states.V, 2),
+        "n_stopped": N_ST, "n_v": N_V, "n_r": states.N_R, "dv": states.DV, "v": r(states.V, 2),
         "mode": states.MODE.tolist(), "prior": r(emissions.prior(), 7),
-        "transitions": [[int(i), int(j), round(float(A[i, j]), 7)] for i, j in nz],
+        # [from, to, P] (to significant digits: many are below 1e-9, and paths through them matter)
+        "transitions": [[int(i), int(j), sig(A[i, j])] for i, j in nz],
+        "p_reanchor": emissions.P_REANCHOR,
         "open_chime_state": states.idx(OPEN_CHIME), "close_chime_state": states.idx(CLOSE_CHIME),
+        "open_state": states.idx(OPEN),
         "chime": {name: {"log_in": r(np.log(p["chime"][name]["in"])), "log_out": r(np.log(p["chime"][name]["out"]))}
                   for name in ("open", "close")},
         "chime_edges": fit.CHIME_EDGES,
         "tone": comb_tables(p["tone"], f_tone[:n_tone], frames.TONE_POOL_BINS),
+        "steady": {"tone": steady("tone_spec"), "accel": steady("accel_spec")},
         "wheel": wheel,
         "level": {k.replace("/", "_"): level(v) for k, v in p["level"].items()},
         "level_outlier": emissions.LEVEL_OUTLIER, "level_floor": emissions.LEVEL_FLOOR,
-        "accel": {"sd": p["accel"]["sd"], "outlier": emissions.ACCEL_OUTLIER[0], "sd_outlier": emissions.ACCEL_OUTLIER[1]},
+        # the rumble's causal gain offset (model/emissions.py RumbleLive)
+        "rumble_live": {k: float(getattr(emissions, f"RUMBLE_LIVE_{k}")) for k in ("INIT_N", "MAX_W", "MAX_SD", "INIT_SD", "CRUISE_V")},
+        "accel": {"outlier": emissions.ACCEL_OUTLIER[0], "sd_outlier": emissions.ACCEL_OUTLIER[1]},
+        # the acceleration's tracker (model/along.py Live) and the heading's fit (model/stations.py)
+        "along": {k: float(getattr(along, k)) for k in (
+            "G", "ACCEL_SD", "ACCEL_SD_PER_RAD_S", "ZERO_WALK", "ZERO_WALK_PER_RAD", "ZERO_SD_PER_RAD_S", "ZERO_DV_SD",
+            "MAX_DV", "MIN_GAIN", "DIRS", "AXIS_WALK", "AXIS_RESET", "SIGN_FORGET", "ZERO_START_SD", "KNOWN", "SIGN_SURE",
+            "CROSS_MIN_V", "CROSS_MAX_TURN")},
+        "motion": {"BASE_S": motion.BASE_S, "MIN_STRETCH_S": motion.MIN_STRETCH_S, "EDGE_S": motion.EDGE_S,
+                   "GYRO_STILL": frames.GYRO_STILL, "GYRO_STILL_MIN": frames.GYRO_STILL_MIN, "LIVE_QUIET_RMS": frames.LIVE_QUIET_RMS,
+                   "LIVE_BIAS_JUMP": frames.LIVE_BIAS_JUMP, "LIVE_BIAS_SLEW": frames.LIVE_BIAS_SLEW,
+                   "N_REFINE": infer.N_REFINE},
         "phone": {"mean": [p["phone"][s]["mean"] for s in phone_state.STATES],
                   "sd": [p["phone"][s]["sd"] for s in phone_state.STATES], "switch": p["phone"]["switch_per_s"]},
         "dsp": {
@@ -96,7 +222,10 @@ def main():
                       "min_partials": frames.CHIME_MIN_PARTIALS,
                       "window": r(signal.get_window(("tukey", 0.25), frames.CHIME_NWIN), 7),
                       "open": [chime_bins(f_chime, fc) for fc in frames.CHIME_PARTIALS["open"]],
-                      "close": [chime_bins(f_chime, fc) for fc in frames.CHIME_PARTIALS["close"]]},
+                      "close": [chime_bins(f_chime, fc) for fc in frames.CHIME_PARTIALS["close"]],
+                      "open_veto": [chime_bins(f_chime, fc) for fc in frames.CHIME_VETO["open"]],
+                      "close_fundamental": chime_bins(f_chime, frames.CHIME_FUNDAMENTAL["close"]),
+                      "fundamental_db": frames.CHIME_FUNDAMENTAL_DB},
             "tone": {"nwin": frames.TONE_NWIN, "nfft": frames.TONE_NFFT, "hop": frames.TONE_HOP, "bins": n_tone,
                      "median": int(frames.TONE_BG_HZ / (f_tone[1] - f_tone[0])) | 1, "pool": 2 * frames.TONE_POOL_BINS + 1,
                      "window": r(signal.get_window(("tukey", 0.25), frames.TONE_NWIN), 7)},
@@ -107,27 +236,40 @@ def main():
             "vib_sos": [r(signal.butter(4, b, btype="band", fs=frames.IMU_FS, output="sos"), 12) for b in frames.VIB_BANDS],
         },
         "track": {
-            "stations": list(tr.stations), "station_s": r(tr.station_s, 0),
-            "step": float(tr.s[1] - tr.s[0]), "curvature": r(tr.curvature, 7), "heading_south": r(heading, 2),
-            "elev_step": float(tr.elev_s[1] - tr.elev_s[0]), "elevation": r(tr.elev, 2),
+            "stations": list(tr.stations), "profiles": [profile(k) for k in keys],
+            "south": keys.index(trackmod.USUAL_TRACK[trackmod.SOUTH]), "north": keys.index(trackmod.USUAL_TRACK[trackmod.NORTH]),
             "declination": trackmod.DECLINATION_DEG,
         },
-        "stations": {k: getattr(stations, k) for k in (
-            "P_SKIP", "DIST_REL", "DIST_ABS", "P_UNEXPLAINED", "YAW_SD", "YAW_OUTLIER", "YAW_WEIGHT", "MIN_YAW_SPEED",
-            "HEADING_SD", "HEADING_OUTLIER", "HEADING_WEIGHT", "BARO_SD", "BARO_OUTLIER", "BARO_WEIGHT", "MIN_BARO_SPEED")},
+        "stations": {k: float(getattr(stations, k)) for k in (
+            "P_SKIP", "LEG_CORE", "LEG_SD", "LEG_OUTLIER_B", "LEG_PRUNE", "P_UNEXPLAINED", "P_FALSE",
+            "YAW_SD", "YAW_OUTLIER", "YAW_WEIGHT", "MIN_YAW_SPEED", "YAW_CROSS_SD",
+            "MIN_MAG_ACCURACY", "HEADING_MAX_DRIFT", "HEADING_DRIFT_WINDOW_S", "HEADING_AXIS_S", "HEADING_AXIS_STEP_S",
+            "HEADING_MAX_SLOPE_SD", "HEADING_SD", "HEADING_OUTLIER", "HEADING_P_BAD", "HEADING_VS_ANY",
+            "START_CHIME_S", "START_CHIME_MIN", "STAND_AFTER_MOVING_S", "STAND_MIN_S", "TERMINUS_TOL_M")},
+        # turning gtfs.json into the station layer's stop patterns (model/patterns.py)
+        "patterns": {k: float(getattr(patterns, k)) for k in (
+            "BUFFER_S", "P_UNKNOWN", "P_SKIP_KNOWN", "P_SKIP_UNKNOWN", "SERVICE_DAY_CUTOFF_HOURS")},
     }
     OUT.write_text(json.dumps(model, separators=(",", ":")))
     print("wrote", OUT, f"{OUT.stat().st_size / 1e6:.2f} MB")
+    export_gtfs()
 
     for rid in paths.recording_ids():
         f = frames.load(rid)
+        print(rid)
         ref = {"open_chime": r(f["open_chime"], 3), "close_chime": r(f["close_chime"], 3), "rumble_db": r(f["rumble_db"], 2),
                "vib_low": r(f["vib_db"][:, 0], 2), "vib_high": r(f["vib_db"][:, 1], 2), "gyro_rms": r(f["gyro_rms"], 3),
-               "acc_mean": r(f["acc_mean"], 4),
+               "acc_mean": r(f["acc_mean"], 4), "acc_live": r(f["acc_live"], 5), "live_q": r(f["live_q"], 5),
                "tone_spec": {str(b): r(f["tone_spec"][:, b], 2) for b in (150, 300, 475, 700)},
                "accel_spec": {str(b): r(f["accel_spec"][:, b], 2) for b in (100, 250, 500)}}
-        if "baro_alt" in f:
-            ref["baro_alt"] = r(f["baro_alt"], 2)
+        # the line spectra as the tables see them (features/comb.py)
+        tone, acc = comb.steady_removed(f, "tone_spec"), comb.steady_removed(f, "accel_spec")
+        ref["tone_steady"] = {str(b): r(tone[:, b], 2) for b in (150, 300, 475, 700)}
+        ref["accel_steady"] = {str(b): r(acc[:, b], 2) for b in (100, 250, 500)}
+        res = infer.infer(p, f)
+        pats = ride_patterns(rid)
+        ref["full"], ref["causal"], ref["exact"] = (beliefs(p, f, "full", res, pats), beliefs(p, f, "causal", res, pats),
+                                                    beliefs(p, f, "exact", pats=pats))
         out = paths.derived("app", f"{rid}.ref.json")
         out.write_text(json.dumps(ref, separators=(",", ":")))
     print("wrote reference features to", paths.derived("app", "x").parent)

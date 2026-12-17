@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import csv
+import json
 import tomllib
 from dataclasses import dataclass
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import numpy as np
 
 from common import paths
+from maps import track
 
 
 def _f(v: str) -> float:
@@ -24,6 +28,28 @@ class Stop:
     t_close: float  # door-close chime starts
     t_close_end: float
     t_depart: float  # wheels start
+
+    @property
+    def times(self) -> np.ndarray:
+        """All finite labelled timestamps of this stop."""
+        t = np.array([self.t_arrive, self.t_open, self.t_open_end, self.t_close, self.t_close_end, self.t_depart])
+        return t[np.isfinite(t)]
+
+    # A stop where the train stood but this car's doors stayed shut (only some cars open
+    # at a short platform) has no chimes, only t_arrive and t_depart.
+    @property
+    def doors(self) -> bool:
+        return bool(np.isfinite(self.t_open) or np.isfinite(self.t_close))  # either chime heard
+
+    @property
+    def t_still(self) -> float:
+        """From when the train is known to stand: wheels stop, else the door-open chime."""
+        return self.t_arrive if np.isfinite(self.t_arrive) or not self.doors else self.t_open
+
+    @property
+    def t_leave(self) -> float:
+        """Until when it is known to stand: wheels start, else the end of the door-close chime."""
+        return self.t_depart if np.isfinite(self.t_depart) or not self.doors else self.t_close_end
 
 
 def journey(rid: str) -> dict:
@@ -49,6 +75,16 @@ def presence(rid: str) -> list[tuple[float, float, str]]:
     return [(float(r["t0"]), float(r["t1"]), r["where"]) for r in rows]
 
 
+def modes(rid: str) -> list[tuple[float, float, str]]:
+    """Optional modes.csv: the train's mode over intervals that stops.csv (one opening and one
+    closing per station) can't describe, e.g. doors reopening during a long hold. `mode` is a
+    labels.frames.MODE_KEYS name or "unknown"; these override what stops.csv implies."""
+    path = paths.LABELS / rid / "modes.csv"
+    if not path.exists():
+        return []
+    return [(float(r["t0"]), float(r["t1"]), r["mode"]) for r in csv.DictReader(path.open())]
+
+
 def table(rid: str, name: str) -> dict[str, np.ndarray]:
     """A numeric/str CSV in <labels>/<id>/ as columns."""
     rows = list(csv.DictReader((paths.LABELS / rid / name).open()))
@@ -62,7 +98,22 @@ def table(rid: str, name: str) -> dict[str, np.ndarray]:
     return out
 
 
-def station_s() -> dict[str, float]:
-    """Station -> distance along the line (m), from the map."""
-    rows = csv.DictReader((paths.HERE / "maps" / "data" / "stations.csv").open())
-    return {r["station"]: float(r["s_m"]) for r in rows}
+def leg_m(a: str, b: str) -> float:
+    """Metres a train runs from station a to station b (maps/track.py: Line.leg_m)."""
+    tr = track.load()
+    return float(tr.leg_m(tr.stations.index(a), tr.stations.index(b)))
+
+
+def ends(rid: str) -> str:
+    """First and last labelled stations of a labelled ride."""
+    s = stops(rid) if (paths.LABELS / rid / "stops.csv").exists() else []
+    return f"{s[0].station} -> {s[-1].station}" if s else "no stops labelled"
+
+
+def describe(rid: str) -> str:
+    """How to name a ride on a terminal: its start date (Pacific) and first and last
+    labelled stations, e.g. "Mar 3, San Francisco -> Palo Alto" (made up). Printed only, never
+    written to a file git sees (AGENTS.md)."""
+    meta = json.loads((paths.RECORDINGS / rid / "meta.json").read_text())
+    day = datetime.fromtimestamp(meta["started_unix_s"], ZoneInfo("America/Los_Angeles"))
+    return f"{day:%b} {day.day}, {ends(rid)}"

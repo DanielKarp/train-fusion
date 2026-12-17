@@ -12,15 +12,35 @@ struct Model: Decodable {
         let table: [[Double]]  // [speed band][prominence bin] log-likelihood ratio
         let extra: Int  // extra max-pooling (bins each side) before the lookup
     }
-    struct Comb: Decodable { let partials: [Partial]; let z_edges: [Double] }
-    struct Level: Decodable { let mu: [Double]; let sd: Double; let weight: Double }
-    struct Accel: Decodable { let sd: Double; let outlier: Double; let sd_outlier: Double }
+    /// Two partials close enough to collide (the wheel's 1x line and the bogie's
+    /// wheelbase), scored together through one 2-D table.
+    struct Joint: Decodable {
+        let bin1: [Int], bin2: [Int]  // per speed state: spectrum bin of each, -1 = off the end
+        let band: [Int]  // per speed state: first index of `table`
+        let z_edges: [Double]  // prominence bins of this table (coarser than the comb's)
+        let table: [[[Double]]]  // [speed band][bin of partial 1][bin of partial 2] log-likelihood ratio
+        let extra1: Int, extra2: Int
+    }
+    struct Comb: Decodable { let partials: [Partial]; let z_edges: [Double]; let joints: [Joint]? }
+    struct Level: Decodable {
+        let mu: [Double]  // per state
+        let sd: Double; let weight: Double
+        // an AR(1) residual (the rumble): coefficient, innovation sd, weight
+        let ar_phi: Double?; let ar_sd: Double?; let ar_weight: Double?
+    }
+    struct Accel: Decodable { let outlier: Double; let sd_outlier: Double }
     struct Phone: Decodable { let mean: [Double]; let sd: [Double]; let `switch`: Double }
     struct Bins: Decodable { let `in`: [Int]; let side: [Int] }
     struct ChimeDSP: Decodable {
         let nwin: Int; let hop: Int; let db: Float; let min_partials: Int
         let window: [Float]; let open: [Bins]; let close: [Bins]
+        let open_veto: [Bins]  // a door-open frame doesn't count if all of these are present too
+        let close_fundamental: Bins  // a door-close frame counts only if this is `fundamental_db` up
+        let fundamental_db: Float
     }
+    /// What is taken out of a line spectrum before the tables see it: per bin, the mean (or
+    /// a percentile) of the excess power over the `window` seconds ending `gap` before.
+    struct Steady: Decodable { let window: Int; let gap: Int; let percentile: Double? }
     struct LineDSP: Decodable {
         let nwin: Int; let nfft: Int; let hop: Int?; let bins: Int; let median: Int; let pool: Int; let window: [Float]
     }
@@ -33,36 +53,54 @@ struct Model: Decodable {
         let rumble_sos: [[Double]]
         let vib_sos: [[[Double]]]
     }
-    struct Track: Decodable {
-        let stations: [String]; let station_s: [Double]
+    /// One track of one section of the line. Positions on it are metres into the section
+    /// along this track, increasing southwards; not comparable with another track's.
+    struct Profile: Decodable {
+        let section: String; let track: String
+        let station_s: [Double]  // where a train stands at each station
         let step: Double; let curvature: [Double]; let heading_south: [Double]
-        let elev_step: Double; let elevation: [Double]
+    }
+    struct Track: Decodable {
+        let stations: [String]  // north to south
+        let profiles: [Profile]
+        let south: Int; let north: Int  // in profiles: the track a train of each direction runs on
         let declination: Double
     }
 
     let n_stopped: Int
     let n_v: Int
+    let n_r: Int  // regimes: moving states are n_stopped + regime * n_v + speed index
     let dv: Double
     let v: [Double]  // speed of every state
     let mode: [Int]  // mode of every state (0 moving, 1...5 the stop cycle)
     let prior: [Double]
-    let transitions: [[Double]]  // [from, to, probability]
+    /// [from, to, probability], without the re-anchor: into a second where a door-open
+    /// chime is heard, every state also goes straight to that chime's state with
+    /// probability `p_reanchor` (and everything else is scaled by 1 - p_reanchor).
+    let transitions: [[Double]]
+    let p_reanchor: Double
     let open_chime_state: Int
     let close_chime_state: Int
+    let open_state: Int  // doors open
     let chime: [String: Chime]
     let chime_edges: [Double]
     let tone: Comb
+    let steady: [String: Steady]  // "tone", "accel"
     let wheel: [String: Comb?]
     let level: [String: Level?]
     let level_outlier: Double
     let level_floor: Double
+    let rumble_live: [String: Double]  // model/emissions.py's RUMBLE_LIVE_*
     let accel: Accel
+    let along: [String: Double]  // model/along.py's constants
+    let motion: [String: Double]  // features/motion.py's and frames.py's
     let phone: Phone
     let dsp: DSP
     let track: Track
-    let stations: [String: Double]
+    let stations: [String: Double]  // the station layer's constants, and the rule for its stops
+    let patterns: [String: Double]  // model/patterns.py's: turning a schedule into stop patterns
 
-    var n: Int { n_stopped + n_v }
+    var n: Int { n_stopped + n_r * n_v }
 
     static func load() throws -> Model {
         guard let url = Bundle.main.url(forResource: "model", withExtension: "json") else {
@@ -94,33 +132,56 @@ struct Belief: Sendable {
         let alternative: String?  // the runner-up, as "last → next", when it is a real contender
     }
 
-    /// One station stop, by the leading edge of each door chime (seconds into the recording).
+    /// One stop the station layer was given: the first door chime heard, then each stand
+    /// after a run. Times are seconds into the recording.
     struct Stop: Sendable, Identifiable {
-        let opened: Int
-        var closed: Int?
-        var station: String?  // the best guess, right or wrong: see `stations` for how sure
-        var id: Int { opened }
+        let at: Int  // when it was counted (the train had stood for a while by then)
+        let stood: Int  // when the train started standing
+        var opened: Int?  // the leading edge of the door-open chime, if one was heard
+        var closed: Int?  // ... and of the door-close chime
+        var station: String?  // in the most likely explanation of the stops so far; nil: not at a station
+        var id: Int { at }
     }
 
     var stopLog: [Stop] = []  // oldest first
-    /// A door-open chime is believed but not yet counted as a stop (that takes about 3 s):
-    /// `place`, `stops` and `stopLog` are still about the leg just finished.
-    var stopPending = false
-    var place: Place?  // nil until a door opening has been heard and a station can be named
+    var place: Place?  // nil until the first stop, and while no station is likely enough
     var second = 0  // recording time this belief is about: the latest second that is complete
     var speedMean = 0.0  // m/s
     var speedSd = 0.0
-    var acceleration: Double?  // m/s^2: how the believed speed has changed over the last 3 s
+    var regimeP: [Double] = []  // braking, coasting, accelerating at part / at full traction: P(regime | moving)
     var speedHist: [Float] = []  // P(speed in [k, k+1) m/s), moving states only
     var pStanding = 0.0
     var modeP: [Double] = []  // moving, stopped before doors, door-open chime, doors open, door-close chime, stopped after doors
     var phoneP: [Double] = []  // resting, held, handled
-    var distanceSinceStop = 0.0  // m, since the last door-open chime (or the start)
-    var stops = 0
-    var legs: [Double] = []  // m, distance of each completed leg
-    var stations: [Station] = []  // most probable first; empty before the first stop
-    var accelInUse = false  // along-track acceleration is being trusted right now
-    var accelReading: Double?  // m/s^2 along the track as the accelerometer has it (sign and zero applied), when in use
+    var distanceSinceStop = 0.0  // m, since the latest stop (any, real or not)
+    var stops = 0  // 0 until a door chime has been heard: before that nothing is shown
+    var legs: [Double] = []  // m, distance into each stop after the first, as measured when it was counted
+    var pReal: Double?  // how likely the latest stop was at a station, given the stops so far
+    var stations: [Station] = []  // where the train last stopped at a station, most probable first; empty before the first stop
+    /// One of the station layer's stop patterns (StopPattern) and P(it | the stops so far).
+    struct Pattern: Sendable {
+        let name: String  // model/patterns.py's
+        let route: String
+        let southbound: Bool
+        let isUnknown: Bool
+        let p: Double
+    }
+    var patterns: [Pattern] = []  // the station layer's order; before the first stop, the priors
+    /// Which scheduled trip the train is (RideTimetable.trip), once the position is confident.
+    enum Trip: Sendable, Equatable {
+        case missing  // the timetable has no trips for when the ride started
+        case notYetKnown  // the position isn't confident yet
+        case unknownPattern  // confident, but only the all-stations fallback is a likely stop pattern
+        case noneFits  // confident, but no trip of a likely stop pattern fits the door times
+        case trip(String)  // its name, e.g. "101"
+    }
+    var trip: Trip = .notYetKnown
+    /// The trip's stations and when it is scheduled to leave each (Unix s), in travel
+    /// order, once there is a trip; else empty.
+    var schedule: [(station: String, time: Double)] = []
+    var accelInUse = false  // the direction the train accelerates in is known right now
+    var accelReading: Double?  // m/s^2 along the track as the accelerometer has it (direction and zero applied), when in use
+    var accelDial: AccelDial?  // what the acceleration's tracker believes, once it runs
     /// How strongly the motor tone / the wheel-rotation lines back the believed speed: log
     /// likelihood there relative to the average over speeds, averaged over the last few
     /// seconds. nil = that measurement isn't being read (wheel lines: phone being handled).

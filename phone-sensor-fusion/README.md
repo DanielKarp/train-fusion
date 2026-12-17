@@ -4,99 +4,91 @@ Where is the train, how fast is it going, and is it at a platform, from nothing 
 riding on it: the microphone, accelerometer and gyroscope recorded by the
 [recorder app](../docs/recorder.md). No GPS, no network.
 
-Built from four rides on Caltrain's electric trains (ten legs each; called A–D here,
-and which trains they were is deliberately not in the repo): three with the phone lying on a surface, one with it in
-a hand next to a conversation. The two newer recordings also carry magnetometer,
-barometer and iOS's fused device-motion data; the station layer uses heading (from the
-fused attitude) and the barometer when a recording has them.
+Built from labelled rides on Caltrain's electric trains, with the phone either lying on a
+surface or held in a hand. Newer recordings also carry magnetometer and fused
+device-motion data; the station layer uses compass heading (from the fused attitude) when a
+recording has it.
 
-## Results
+## The accelerometer, in any phone state
 
-Four rides, A–D, ten legs each. Each is scored
-with a model fitted on the other three. The test needs no labels of its own: **the distance
-the model says the train ran between two door openings, against the map distance between
-those two stations.**
+The train's acceleration is read from the accelerometer whatever the phone is doing: lying
+still, in a hand, or carried to a seat or to the door. The readings are turned into axes
+that the gyroscope keeps still ([features/README.md](features/README.md), the gyro frame),
+and the model finds the train's direction and the zero in them
+([model/README.md](model/README.md), Layer 1). Before, it was read only where the phone lay
+still. Leave one ride out, every labelled leg. Smoothed, before → after:
 
-| test ride | phone | stops found | leg distance error, mean (max) | bias | same, summed filtered speeds | speed RMSE |
-|---|---|---|---|---|---|---|
-| ride A | in a hand, people talking | 11 of 11, 0 false | 8.1 % (51.7 %) | −5.8 % | 12.3 % | 3.55 m/s |
-| ride B | resting | 11 of 11, 0 false | 1.5 % (8.7 %) | +0.7 % | 0.7 % | 0.49 m/s |
-| ride C | resting; motor tone barely audible | 11 of 11, 1 false | 3.8 % (21.0 %) | +1.1 % | 5.8 % | 0.69 m/s |
-| ride D | resting | 11 of 11, 0 false | 0.8 % (2.7 %) | +0.5 % | 2.0 % | 0.46 m/s |
+| | before | after |
+|---|---|---|
+| leg distance error, mean / 90th percentile / worst | 1.5 / 2.4 / 42 % | 1.0 / 1.9 / 8 % |
+| ... legs with the phone in a hand | 1.3 / 2.8 / 3.8 % | 1.1 / 2.2 / 3.2 % |
+| ... each ride's first leg (boarding, walking to a seat), mean | 1.9 % | 1.1 % |
+| ... each ride's last leg (getting up, walking to the door), mean | 3.3 % | 2.1 % |
+| wheels start, median / 90th percentile error, phone in a hand | 0.9 / 2.3 s | 0.7 / 2.0 s |
+| wheels start, phone resting | 0.8 / 1.4 s | 0.4 / 1.0 s |
+| wheels stop, phone in a hand | 0.7 / 2.0 s | 0.3 / 1.0 s |
+| stops missing, spurious (of 202) | 3, 3 | 0, 0 |
 
-Over all 40 legs: mean error 3.5 %, median 1.0 %, 30 legs within 2 %, 35 within 5 %, 3 worse
-than 10 %.
+The filter (what a phone could show at each second). The middle column is not something a
+phone can do: it is the filter handed the direction and the zero fitted to the whole
+recording, and is there to show what looking ahead was worth. The last finds them as it
+goes ([model/README.md](model/README.md), Layer 1, "The filter"):
 
-The bad legs, and why:
+| | before | whole recording's direction and zero | found as it goes |
+|---|---|---|---|
+| leg distance error, mean / 90th percentile / worst | 2.3 / 5.1 / 34 % | 1.2 / 2.2 / 19 % | 1.8 / 4.0 / 26 % |
+| ... legs with the phone resting | 1.9 / 3.9 / 34 % | 1.0 / 1.9 / 9 % | 1.2 / 2.3 / 10 % |
+| ... legs with the phone in a hand | 3.7 / 7.1 / 34 % | 1.9 / 3.3 / 19 % | 4.0 / 9.9 / 26 % |
+| ... each ride's first leg, mean / median | 7.3 / 4.0 % | 2.2 / 1.0 % | 4.5 / 1.2 % |
+| ... each ride's last leg, mean | 3.1 % | 2.1 % | 2.5 % |
+| wheels start, median / 90th percentile error, phone resting | 1.6 / 3.8 s | 0.7 / 1.6 s | 0.6 / 1.2 s |
+| wheels start, phone in a hand | 9.0 / 17 s | 1.0 / 3.0 s | 2.5 / 16 s |
+| wheels stop, phone resting | 1.2 / 3.0 s | 0.8 / 2.6 s | 1.3 / 3.2 s |
+| wheels stop, phone in a hand | 1.5 / 3.0 s | 0.9 / 2.0 s | 1.1 / 3.0 s |
+| live localiser: median time to fix; rides never fixed | 391 s; 2 | 198 s; 0 | 195 s; 1 |
+| ... time lost; confidently wrong | 202 s; 164 s | 0; 0 | 0; 0 |
 
-- **ride A, two legs (−52 %, −17 %): the wheel-rotation lines with the phone in a
-  hand.** This is the only hand-held ride, so the model applies tables learned on resting
-  phones, and here they pull the speed off. With that measurement removed this ride scores
-  3.8 % (max 15 %). It helped when there was one resting ride to borrow from (2.1 %) and
-  hurts with three; neither says what properly fitted hand-held tables would do.
-- **ride C, last leg (+21 %):** the phone is picked up 27 s before arrival, and on
-  this ride there is no audible motor tone to carry the speed once the accelerometer is gone.
-- **ride B, first leg (+8.7 %)** and the false stop on ride C (on
-  the platform): the stretch before and just after boarding, see below.
+So, found as it goes: with the phone lying still, most of what the whole recording's gave,
+and departures seen as early; with the phone in a hand, no better than before on distance,
+though the typical departure is seen 6 s sooner. It is a tenth of a second *later* than before
+to believe a resting train has stopped: the zero has drifted over the leg, and isn't pinned
+again until the doors open. The filter also reads the curves in the sideways acceleration
+(`model/README.md`, Curves): it turns the direction with them, and gives the station layer
+a yaw rate in any phone state. That is what brought its time to fix from 306 to about 200 s; the
+distances didn't move.
 
-On ride C the motor tone is almost absent from the audio (different
-trainset, or where the phone lay; not looked into yet). The model still gets 3.8 % because
-the accelerometer carries it: without the wheel-rotation lines that ride scores 35 %,
-without the along-track acceleration 22 %, without the tone 3.8 %.
+(The wheel times in a hand are partly an earlier model's own, `model/README.md`,
+Evaluation; the distances are against the map.) Not done: the app's port.
 
-Given the map but **no idea where on the line the ride is or which way it is going**
-(26 stations × 2 directions, equally likely), the station layer's belief after each stop,
-using only the stops so far. The first stop can never be named (nothing to go on yet), so
-"right from stop 2 on" is the best possible:
-
-| what the station layer may use | ride A | ride B | ride C | ride D |
-|---|---|---|---|---|
-| leg distances only | from stop 6 | from stop 3 | from stop 5 | from stop 3 |
-| + yaw (curves) | from stop 6 | from stop 2 | from stop 3 | from stop 2 |
-| + heading (no yaw) | – | – | from stop 3 | from stop 2 |
-| + barometer (no yaw) | – | – | from stop 4 | from stop 3 |
-| + yaw + heading + barometer | from stop 6 | from stop 2 | **from stop 2** | from stop 2 |
-
-Heading and barometer exist only in rides C and D; rides A and B are treated
-exactly as before (–). On ride A the layer is misled by that ride's −52 % leg.
-Heading's contribution is the direction of travel; the barometer's is small on its own
-(the car's own pressure wanders by metres), and it slightly lowers confidence at stop 2 on
-ride D (0.99 against 1.00).
-
-`python -m model.plot` draws each ride's result (speed, mode and phone state against the
-labels) into `data/phone-sensor-fusion/model/`.
-
-What each measurement contributes (mean leg distance error with it removed; `just psf --ablate`):
-
-| | ride A (held) | ride B | ride C (no tone) | ride D |
-|---|---|---|---|---|
-| everything | 8.1 % | 1.5 % | 3.8 % | 0.8 % |
-| without the motor tone | 31 % | 2.4 % | 3.8 % | 1.9 % |
-| without the wheel-rotation lines | 3.8 % | 0.7 % | 35 % | 0.9 % |
-| without the along-track acceleration | (unused) | 1.6 % | 22 % | 1.5 % |
-| without the rumble level | 8.6 % | 1.6 % | 5.5 % | 0.6 % |
-| without vibration levels | 8.1 % | 1.5 % | 55 % | 0.8 % |
-
-What doesn't work yet, plainly:
+## What doesn't work yet
 
 - **The model doesn't know about not being on the train.** Every recording starts before
   boarding and ends after getting off. Steady platform tones sit exactly where the motor tone is at
   36 m/s, so until the first door chime the model believes it is on a fast train, and it
-  found one false stop on a platform. The first door-open chime re-anchors it
-  (`P_REANCHOR`). When the rider is on the train is *labelled*
+  can find a false stop on a platform. The first door-open chime re-anchors it
+  (`P_REANCHOR`; only in a second where the chime is heard). When the rider is on the train is *labelled*
   (`presence.csv` in the labels, now about 25 minutes of off-train time), so an off-train
   state can be learned; a hand-built one was tried and removed (it could only be made to
   work by reporting every mid-ride start as "off the train").
 - **Online (filter-only) estimates with the phone in a hand** lose the train for tens of
-  seconds at a time when speech covers the tone at low speed (8 % mean leg error, single legs
-  off by a third). Smoothing repairs it; a fixed-lag smoother would be the online answer.
-- **The hand-held ride reads long by ~3 % without the wheel lines.** About 0.7 % is the tone constant differing between
+  seconds at a time when speech covers the tone at low speed. Smoothing repairs it; a fixed-lag smoother would be the online answer.
+- **The hand-held ride reads long without the wheel lines.** Part of it is the tone constant differing between
   the two trainsets (wheel wear?); the rest is unexplained.
-- **Wheel-rotation lines with the phone in a hand** are applied with tables borrowed from
-  resting phones (there is one hand-held ride, so none can be fitted without testing on
-  it), and in the four-ride cross-validation that hurts (above).
+- **Wheel-rotation lines with the phone in a hand** use held tables fitted on the hand-held
+  rides (two so far). Left out of training, one of them leaves too little held data, and its
+  fold borrows tables from resting phones, which hurts it in cross-validation.
+- **A long stand with the phone in a hand** can still read as creeping at a few m/s (ride J's
+  longest hold: about 3.4 m/s, up to 8, for most of the three minutes in a hand, which makes
+  that leg about 40 % long; it was 7.5 m/s and 75 % before the waits got a 1200 s mean and
+  the vibration levels stopped counting in a hand). The motor tone says nothing below
+  10 m/s, and its lines and the wheel lines pick up speech and handling: nothing tells
+  standing from slow enough.
+- **A leg with nothing to read the speed from** (no motor tone in view, as on ride J's leg
+  after its long hold) runs at the dynamics' cruise, which can be far too fast; it then
+  meets the stop from a speed no likely braking curve gets down from, and jumps to rest at
+  the door-open chime (before the re-anchor needed a heard chime, it "stopped" early
+  through a door cycle nobody heard, and crept the rest of the way).
 - **Switches and level crossings** show nothing in one-second vibration levels.
-- Four rides, one line, one phone, one hand-held ride. Every number above is from 40 legs.
 
 ## To come back to when there is more data
 
@@ -111,9 +103,9 @@ What doesn't work yet, plainly:
   hand-held ride has one. Not built: the door pressure step as a door detector, heading
   for a recording started inside the train, the barometer as a position clue before the
   first stop.
-- **Wheel-rotation lines with the phone in a hand**: currently applied with tables borrowed
-  from resting phones, which hurt the one hand-held ride in cross-validation. Needs a
-  second hand-held ride to fit and test properly.
+- **Wheel-rotation lines with the phone in a hand**: held tables come from two hand-held
+  rides, and a hand adds lines of its own (a steady 4-5 Hz one on one ride). Needs a third
+  to fit and test them properly.
 - **An off-train state**, learnable now that `presence.csv` holds about 25 minutes of
   off-train time.
 
@@ -125,19 +117,20 @@ The pipeline is five folders, each with its own README, used in this order:
 |---|---|---|
 | [`exploration/`](exploration/README.md) | scripts that look at the raw recordings, and what they found | nothing downstream imports it |
 | [`maps/`](maps/README.md) | the Caltrain line as a 1-D track model from OpenStreetMap: stations, curvature, switches, crossings | `maps/data/` checked in |
-| [`labels/`](labels/README.md) | manual and semi-automatic ground truth: stations, door chimes, wheel stop/start, on/off the train, phone handling, speed | the labels themselves are in `../data/recordings/labels/<recording>/`, not checked in |
+| [`labels/`](labels/README.md) | manual and semi-automatic ground truth: stations, door chimes, wheel stop/start, on/off the train, phone handling, speed | the labels themselves are in `~/data/train-fusion/recordings/labels/<recording>/`, not checked in |
 | [`features/`](features/README.md) | measurements per second, from deterministic signal processing to small learned classifiers | cached in `data/phone-sensor-fusion/features/` |
 | [`model/`](model/README.md) | the HMM over (mode, speed), the station layer on top, fitting, evaluation | `params/all.json` (fitted on every ride) checked in; the cross-validation fits go to `data/` |
 
-`app/` exports the fitted model for the phone app's online inference and checks the app's
-port against this pipeline ([docs/recorder.md](../docs/recorder.md)). [`viewer/`](viewer/README.md) is a web page for exploring all of it on one time axis while
-the audio plays. `common/` has the recording loader (the only code that reads the raw files) and paths;
+`app/` exports the fitted model for the phone app's online inference, with what this
+pipeline's online model believes about each recording, and checks the app's port against it
+([docs/recorder.md](../docs/recorder.md)). [`viewer/`](viewer/README.md) is a web app with the evaluation's per-ride and per-leg
+tables, and each ride in detail: spectrograms, the model's beliefs and the audio on one time axis. `common/` has the recording loader (the only code that reads the raw files) and paths;
 `pipeline.py` runs features → fit → infer → evaluate; `tests/` checks the inference code
 against brute force.
 
 ```
 recording ──► features/frames ──► features/phone_state ──► features/motion ─┐
- (audio,        raw per-second      resting / held /         along-track     │
+ (audio,        raw per-second      resting / held /         horizontal      │
   accel,        measurements        handled (learned)        accel, yaw      ▼
   gyro)              │                                                   model/infer ──► model/stations
                      └── features/comb (learned: speed from spectral lines) ─►  mode, speed,     station,
@@ -148,15 +141,18 @@ maps ─────────────────────────
 ## Running it
 
 Inside the repo's nix shell (`direnv allow`; or prefix commands with `bin/psf-dev`), from
-this directory. Recordings are in `../data/recordings/raw/<id>/` and labels in `../data/recordings/labels/<id>/`:
-`just sync-recordings` fetches both from the bucket (and uploads new labels).
+this directory. Recordings are in `~/data/train-fusion/recordings/raw/<id>/` and labels in
+`~/data/train-fusion/recordings/labels/<id>/`, shared by every worktree (`common/paths.py`):
+`just sync-recordings` fetches both from the bucket (and uploads new labels). What the code
+computes goes to the worktree's own `../data/phone-sensor-fusion/`.
 
 ```sh
-python -m pipeline              # features if missing, then leave-one-recording-out: fit, infer, evaluate
+python -m pipeline              # features if missing, then leave-one-recording-out: fit, infer, evaluate; kept as a run (--name)
 python -m pipeline --ablate     # ... also with each measurement removed / alone
+python -m pipeline --jobs 4     # ... 4 recordings / folds at a time (default: one per core; a fold's worker holds every ride's features)
 python -m pipeline --final      # fit on every labelled recording -> params/all.json
 python -m model.plot            # result plots -> data/phone-sensor-fusion/model/<id>.cv.png
-python -m viewer.export && python -m viewer.serve   # the viewer, http://127.0.0.1:3040
+python -m model.schemas && (cd viewer && npm install && npm run dev)   # the results viewer, http://127.0.0.1:3040 (just psf-view: on the tailnet)
 python -m pytest -q tests
 ```
 
@@ -174,15 +170,17 @@ Rebuilding the map (only if OpenStreetMap changed): `python -m maps.fetch_osm &&
   believed position, pressure against elevation). The station layer already carries the
   position needed to look those up; `maps/data/profile.csv` already has heading (elevation
   is not downloaded yet). Nothing else changes. Two things were deliberately *not* built
-  because a magnetometer makes them easy: a causal estimate of the phone's orientation
-  (`features/motion.py` uses whole resting stretches), and anything for curves with the
-  phone in a hand.
+  because a magnetometer makes them easy: anything for curves with the phone in a hand,
+  and a compass prior on which way the train is heading (the filter finds that from the
+  first departure, `model/along.py` `Live`; a heading would give the axis before it).
 - **Online, on the phone.** All per-second features need at most a few seconds of signal;
-  the phone-state classifier is a forward filter; the HMM has 157 states and its forward
-  step is one 157 × 157 matrix product per second; the station layer updates once per stop.
-  `v_filt` in the results is exactly what a live filter would have reported. Not causal
-  yet: the orientation in `features/motion.py`, and the two-pass estimate of the
-  accelerometer's sign and offset in `model/infer.py` (both become running estimates).
+  the phone-state classifier is a forward filter; the HMM has 613 states and its forward
+  step is one 613 × 613 matrix product per second (sparse: a state can reach about 50 others); the station layer updates once per stop.
+  `v_filt` in the results is what a live filter would have reported: the acceleration it
+  uses is read in a gyro frame that doesn't look ahead, along a direction and about a zero
+  that it finds as it goes (`model/along.py` `Live`). It runs a second forward step per
+  second (the same filter without the acceleration, which the tracker needs) and a few
+  thousand 2 × 2 Kalman updates.
 - **Labels can't leak into the test.** Speed labels use the map (each leg is scaled to its
   map distance), so the map distance of a *test* leg is never seen by the model that is
   tested on it: models are always fitted on other recordings.

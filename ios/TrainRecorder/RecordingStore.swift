@@ -29,7 +29,9 @@ enum RecordingID {
     }()
 
     static func make(_ date: Date) -> String { format.string(from: date) }
-    static func date(_ id: String) -> Date? { format.date(from: id) }
+    /// The date an id starts with (ids from elsewhere, such as the recordings bucket, can
+    /// carry a suffix after it: "<date>-<suffix>").
+    static func date(_ id: String) -> Date? { format.date(from: String(id.prefix(16))) }
 }
 
 /// One ride: its Train Measurements (timings, and what was typed in about the train), kept
@@ -88,8 +90,9 @@ struct Ride: Codable, Identifiable, Equatable {
 
     /// Where the model heard the ride start and end.
     var title: String {
-        guard let origin = stops.first?.station.map(stationShortName) else { return isSample ? "Sample ride" : "Unknown ride" }
-        let destination = stops.count > 1 ? stops.last?.station.map(stationShortName) : nil
+        let named = stops.compactMap(\.station)  // (a stop not at a station has none)
+        guard let origin = named.first.map(stationShortName) else { return isSample ? "Sample ride" : "Unknown ride" }
+        let destination = named.count > 1 ? named.last.map(stationShortName) : nil
         let sure = (stationConfidence ?? 0) > 0.9
         return (isSample ? "Sample: " : "") + origin + (destination.map { " → " + $0 } ?? "") + (sure ? "" : " (unsure)")
     }
@@ -245,7 +248,9 @@ final class RideStore {
             // (the sample's ride is always read afresh: its meta.json follows the generator)
             var ride = ride(id).flatMap { $0.isSample ? nil : $0 } ?? Ride.read(dir, id: id)
             let duration = ride.stoppedProperly ? ride.ended.flatMap { end in ride.started.map { end - $0 } } : nil
-            let recording = Recording(id: id, url: dir, started: RecordingID.date(id), duration: duration, bytes: bytes)
+            // when it started: by its meta.json (NTP-corrected where it can be), else by its id
+            let started = ride.started.map { Date(timeIntervalSince1970: $0) } ?? RecordingID.date(id)
+            let recording = Recording(id: id, url: dir, started: started, duration: duration, bytes: bytes)
             found[id] = recording
             if fm.fileExists(atPath: dir.appendingPathComponent(Self.uploadedMarker).path) {
                 ride.upload = .uploaded

@@ -12,11 +12,12 @@ from here; figures go to `data/phone-sensor-fusion/exploration/`. Rides are call
 | `tone_vs_speed.py <id>` | accelerometer-only odometry against the map; which spectral lines are proportional to speed |
 | `track_features.py <id>` | do the map's curves, switches and level crossings show up in the IMU? |
 | `heading.py`, `magnet.py`, `baro.py`, `fused.py` | the sensors added later (magnetometer, barometer, iOS device motion): see the last section |
+| `gyro_frame.py` | the train's acceleration with the phone in a hand or being handled, in axes the gyro keeps still (13) |
 | `transcribe.py` | whisper transcripts, for station announcements (kept out of the repo: other people's conversations) |
 
 ## The first two recordings
 
-| | ride A | ride B |
+| | one ride | the other |
 |---|---|---|
 | length | 10 legs | 10 legs |
 | phone | in a hand the whole way; starts on the platform | lying flat on a surface for nearly all of it |
@@ -39,14 +40,14 @@ At every station stop, and nowhere else:
 
 A two-of-three-partials detector finds 11 opening and 10 closing chimes in each ride and
 nothing else on the train (two 1 s false closings on the platform before boarding).
-The stop sequence is very regular on ride B: wheels stop, 1.9 s (± 0.15) later
+The stop sequence is very regular on the ride with the phone resting: wheels stop, 1.9 s (± 0.15) later
 the opening chime starts; the train pulls away 13.3 s (± 1.2) after the closing chime starts.
 
 **2. A phone lying still is a good odometer on its own.** (`tone_vs_speed.py`)
 Take the horizontal acceleration along its principal axis, integrate it from wheel-start to
 wheel-stop, with the zero level interpolated between the two dwells:
 
-Over the six legs of ride B through which the phone lay still, integral ÷ map distance is
+Over the six legs of a ride through which the phone lay still, integral ÷ map distance is
 0.987, 0.996, 0.998, 0.996, 0.999 and 1.045.
 
 (The other four legs had the phone picked up part-way.) Peak speeds come out at 31–36 m/s;
@@ -76,7 +77,7 @@ and not at all when it is in a hand (the hand's own motion is 20–30 dB above t
 
 **6. Curves show in the gyro; switches and crossings don't show in vibration.** (`track_features.py`)
 Rotation rate about the vertical against speed × map curvature at the labelled position,
-ride B: slope 0.82, r = 0.69, residual 0.001 rad/s (robust) against curve signals of
+on a ride with the phone resting: slope 0.82, r = 0.69, residual 0.001 rad/s (robust) against curve signals of
 0.01–0.02 rad/s. The sign and the timing of every curve match.
 
 One-second vibration level within 30 m of a mapped switch: −0.1 dB against elsewhere
@@ -85,7 +86,7 @@ a transient of a few tens of ms; finding it needs a different feature (and proba
 lateral axis), which wasn't tried.
 
 **7. Things that mislead.**
-- On the platform (ride A, before boarding) there are steady tones at 950, 1425 and 1925 Hz. 950 Hz
+- On the platform (before boarding) there are steady tones at 950, 1425 and 1925 Hz. 950 Hz
   is where the motor tone is at 36 m/s.
 - Inside the train there are steady lines near 200 Hz at stops (blower?) and a family at
   3.7–4.2 kHz and 7.8 kHz while moving; they are not proportional to speed.
@@ -97,7 +98,7 @@ lateral axis), which wasn't tried.
 
 ## The sensors added later
 
-Two rides (C and D, in opposite directions) also have a raw
+Two later rides (in opposite directions) also have a raw
 magnetometer (100 Hz), a barometer (0.75 Hz) and iOS's fused device motion (100 Hz:
 attitude, gravity, "user" acceleration, bias-corrected rotation rate, calibrated field).
 The phone lay still for nearly all of both rides, so everything below is for a resting
@@ -110,7 +111,7 @@ attitude turns it into a compass heading; the map says what it should be.
 
 | source of attitude | error against the track heading | within 20° | pointing the wrong way |
 |---|---|---|---|
-| iOS fused attitude | median +2°, spread ±7° (ride C); −1°, ±1° (ride D) | 100 % | 0 % |
+| iOS fused attitude | median +2°, spread ±7° on one ride; −1°, ±1° on the other | 100 % | 0 % |
 | magnetic field + gravity, no gyro | median +45°, spread ±47° | 23–37 % | 0–24 % |
 | gyro only, heading *change* since the stretch began | +1°, ±1° | 100 % | – |
 
@@ -142,7 +143,7 @@ Follow-ups (`magnet_gaps.py`), closing what the first look left open:
   60 Hz field before sampling cannot be told from these recordings.
 - *Is the 60 Hz line the train's supply?* No. A line that a 60 Hz source would fold to is
   there **off** the train in both rides at ~4 nT, and on the train it is no stronger
-  (3.5 nT ride D, 1.2 nT ride C). Whatever it is (ambient mains, or the phone), the
+  (3.5 nT on one ride, 1.2 nT on the other). Whatever it is (ambient mains, or the phone), the
   overhead wire adds nothing measurable to it: at most a few nT, where a naive estimate
   for a wire carrying 200 A four metres away is several µT.
 - *Lines proportional to speed at any ratio?* Searched 0.1–40 Hz per m/s on each axis,
@@ -188,8 +189,8 @@ Sliding the map under the ride, the misfit is smallest within ±0.2–0.5 km of 
 position and half as large again 1 km away (2.4 → 3.3 m; 3.7 → 4.3–4.6 m): a whole ride's
 pressure trace places it to roughly a kilometre, with no stops needed. What spoils it:
 the car's own pressure. It dips by the equivalent of several metres while moving, and it
-steps when the doors open: +5.8 ± 0.8 m within 8 s at every stop of ride D
-(a pressurised car venting), but only a −1.5 m blip that recovers in ride C.
+steps when the doors open: +5.8 ± 0.8 m within 8 s at every stop of one ride
+(a pressurised car venting), but only a −1.5 m blip that recovers on the other.
 So doors are visible in pressure, but not the same way in every car. The DEM has its own
 flaw: it drops into every road underpass (spikes in the profile) and needs a median
 filter.
@@ -215,3 +216,37 @@ filter.
   four resting stretches the accelerometer's excess over the labelled speed change
   correlates with the map's grade (|r| 0.4–0.55), in the other two not. Inconclusive, and
   the speed labels on those legs come from the same accelerometer.
+
+**13. In axes that the gyro keeps still, the train's acceleration is there in a hand too.**
+(`gyro_frame.py`)
+- The model used the accelerometer's low-frequency part only where the phone lay still (a
+  principal axis per resting stretch), on the view that a hand says nothing reliable about
+  a 0.05 g acceleration. It does, once the readings are turned back by the rotation the
+  gyroscope measured (the gyro frame, `features/README.md`): the hand turns the phone far
+  more than it accelerates it, and the turning is what the gyro measures. With the vertical
+  taken as the mean reading over ten minutes, the horizontal acceleration follows the
+  labelled speed change with a slope of 0.93-1.08 and a residual of 0.03-0.11 m/s² in a
+  hand (one ride 0.18, against labels traced from a faint tone), against 0.98-1.08 and
+  0.04-0.09 lying still. While the phone is handled or the rider walks: slope still about 1
+  where there are enough labelled seconds to tell, residual 0.1-0.45. Pulling away, braking
+  and the brake's release at a stop all show.
+- The raw gyro with one constant bias taken out (its median over the quietest seconds) does
+  as well as iOS's bias-corrected rotation rate.
+- What matters is how long a memory the vertical has. Over two minutes instead of ten, the
+  slope falls to 0.5-0.7: the train's own acceleration is taken for tilt. This is 11 again
+  (iOS's split keeps 20-40 %), from the other side.
+- The zero wanders by 0.01-0.03 m/s² per 10 s while the phone is still, and by a few tenths
+  when it is picked up or turned over (gyro scale error times the angle turned).
+- In the model (`model/along.py`; the numbers are in the top README): the largest single
+  gain since the steady lines were taken out, and not only in a hand. Legs through which
+  the phone lay still gained too, where the old per-stretch fit had failed or a stretch had
+  ended mid-leg.
+- **Slow sway tells standing from moving, but the model doesn't need it.** The rms over 5 s
+  of the second difference of the per-second horizontal acceleration is 10^-2.5 m/s² for a
+  phone lying still in a standing train and 10^-1.0 in a moving one, at any speed from
+  walking pace up; in a still hand 10^-1.5 against 10^-0.9, with a tenth of the moving
+  seconds below 10^-1.25 and half of the standing ones. Added to the model as a
+  standing / moving likelihood per phone state (on top of the along-track acceleration) it
+  moved no leg's distance by more than the scatter at any weight tried (0.1-0.5), and at
+  the highest a stop went missing. Without the acceleration it didn't make up for it. Not
+  kept.

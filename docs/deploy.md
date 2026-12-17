@@ -1,7 +1,8 @@
 # Deployment (GCP)
 
 The archiver runs on a small VM and archives into a GCS bucket; `just sync` keeps a local
-copy of the bucket in `data/rt` and `data/gtfs`, which the pipeline reads. All
+copy of the bucket in `rt/` and `gtfs/` of `~/data/train-fusion` (shared by every worktree),
+which the pipeline reads. All
 of it is terraform in `infra/` (GCP project `train-fusion`).
 
 ```
@@ -75,8 +76,9 @@ just sync                             # fills this checkout's data/ from the buc
 | `just pull-secrets` | write all secrets into `.env.local` for local runs |
 
 `just sync` downloads only names it doesn't have. Service dates 2+ days old get a
-`data/rt/<date>/.final` marker once downloaded and are never listed again, so it stays
-fast as the archive grows. It warns if nothing new reached the bucket in 15 min.
+`rt/<date>/.final` marker once downloaded and are never listed again, so it stays
+fast as the archive grows. It warns if nothing new reached the bucket in 15 min. `just sync --last-days N`
+lists only the service dates among the N days ending today (and all of `gtfs/`).
 
 ## Secrets
 
@@ -201,22 +203,26 @@ API's host.
 | `just api-deploy` | build `backend/` (Cloud Build) and deploy it |
 | `just tf apply` | change the service's settings (env vars in `api.tf`), scaling, IAM |
 | `gcloud run services logs tail api --region us-west1` | its logs (never tokens or device secrets) |
-| `just deletions` | pending deletion requests (recordings and Train Measurements), and what to run for each |
+| `just deletions` | pending deletion requests (recordings and Train Measurements); type `delete` to carry them all out |
 | `just block-account <uid>` | refuse an account |
 | `just test` | includes the backend's tests (against in-memory fakes, no GCP) |
 
 **Deletion requests** (someone asked for their recordings or Train Measurements to be
-deleted, or deleted their account): `just deletions` lists each pending request with what it
-covers and what to run. Nothing is deleted automatically: for Train Measurements run
-`just delete-measurements <request id>` (it deletes exactly the ones that request lists);
-for uploads, the `gcloud storage rm -r gs://train-fusion-recordings/raw/<upload id>/`
-commands, and also labels made from those uploads (in the bucket's `labels/` and
-`RIDES.md`) and any laptop copies (`data/recordings/`). Then
-`just deletions --done <request id>` (it refuses while that request's measurements are
-still there). Requests promise deletion within 30
-days. Deleted objects stay recoverable for the bucket's 7-day soft-delete window. Upload
-URLs handed out shortly before a request still work for up to 12 hours; the listing says
-when a request is that recent.
+deleted, or deleted their account): run `just deletions`. Nothing is deleted automatically,
+and nothing is deleted until you've seen it: it gives the number of pending requests and when the first is due, then lists what they cover, grouped by the
+account (with its email, if the account still exists) or the device that asked, with each
+Train Measurement's duration and number of stops and each Full Recording's duration, size
+and labels. Type `delete` and it deletes all of it: the measurements (skipping any shared
+again since); each recording's `raw/` and `labels/` in the bucket, its line in the
+bucket's `HIDDEN` and its upload record in Firestore; and marks the requests done.
+Anything else deletes nothing. It doesn't touch laptops' copies (`data/`): those go when
+they're cleared and fetched afresh. It's safe to rerun: what failed is reported and the
+request stays pending.
+
+Requests promise deletion within 30 days; the listing says when one is overdue. A request
+made less than 12 hours ago that covers uploads waits (upload URLs handed out before it
+still work until then), so files still arriving are caught. Deleted objects stay
+recoverable for the bucket's 7-day soft-delete window.
 
 **Blocking an account** (someone abusing the shared upload limits): find its uid (the
 `uid` of its uploads in Firestore, or Identity Platform's user list) and

@@ -132,7 +132,8 @@ struct ContentView: View {
     }
 
     /// For testing from the command line (the simulator):
-    ///   -autoreplay <recording id> [-replayspeed <x> | max] [-dump] [-replayskips n,n,p] [-expandsensors]
+    ///   -autoreplay <recording id> [-replayspeed <x> | max] [-dump] [-causal | -exact] [-replayskips n,n,p] [-sensors | -belief]
+    /// (causal: without the gyro's yaw rate; exact: without acceleration, yaw and heading: Replay.run)
     /// (skips: next / previous stop, one every two seconds, to exercise the controls)
     private func autoReplay() {
         let args = ProcessInfo.processInfo.arguments
@@ -179,27 +180,25 @@ private struct TrackScreen: View {
             if replay.recording == nil, !recorder.isRecording {
                 idle
             } else {
-                ScrollView {
-                    VStack(spacing: 12) {
-                        if replay.recording != nil {
-                            BeliefView(belief: replay.store.belief, start: replay.recording?.started,
-                                       message: replay.store.message, waiting: "Loading the recording…")
-                        } else {
-                            trainRow
-                            BeliefView(belief: recorder.inference.belief, start: recorder.startedAt,
-                                       message: recorder.inference.message, waiting: "Listening…")
-                            if let problem = recorder.live.audio.error {
-                                Text(problem).font(.footnote).foregroundStyle(.red)
-                            }
-                        }
-                        if let error = recorder.error {
-                            Text(error).font(.footnote).foregroundStyle(.red).multilineTextAlignment(.center)
+                // (not scrolled as a whole: what scrolls is inside BeliefView, so the rest stays put)
+                VStack(spacing: 12) {
+                    if replay.recording != nil {
+                        BeliefView(belief: replay.store.belief, start: replay.recording?.started,
+                                   message: replay.store.message, waiting: "Loading the recording…", dial: replay.store.dial)
+                    } else {
+                        trainRow
+                        BeliefView(belief: recorder.inference.belief, start: recorder.startedAt,
+                                   message: recorder.inference.message, waiting: "Listening…", dial: recorder.inference.dial)
+                        if let problem = recorder.live.audio.error {
+                            Text(problem).font(.footnote).foregroundStyle(.red)
                         }
                     }
-                    .padding()
-                    .padding(.bottom, 40)
-                    .frame(maxWidth: .infinity)
+                    if let error = recorder.error {
+                        Text(error).font(.footnote).foregroundStyle(.red).multilineTextAlignment(.center)
+                    }
                 }
+                .padding([.horizontal, .top])
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
         }
     }
@@ -252,7 +251,7 @@ private struct TrackScreen: View {
                              text: "Microphone access is off, so rides can't be recorded.")
         } else if recorder.motionDenied, !motionWarningDismissed {
             PermissionBanner(symbol: "barometer",
-                             text: "Motion & Fitness access is off, so there's no barometer. Recording works, but placing the train on the line is less sure.",
+                             text: "Motion & Fitness access is off, so recordings have no barometer. Everything else works.",
                              onDismiss: { motionWarningDismissed = true })
         }
     }

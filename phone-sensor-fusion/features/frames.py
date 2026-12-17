@@ -7,30 +7,68 @@ it can run on the phone as the samples arrive. Nothing here knows about labels o
 Frame n covers recording time [n, n+1) s. Per recording, features/<id>.frames.npz holds:
 
   open_chime, close_chime [T]  fraction of the second in which the door-open /
-                               door-close chime's partials are present (0..1)
+                               door-close chime's partials are present (0..1); for
+                               the open chime, not while a tone an octave below sounds;
+                               for the close chime, only with its fundamental
   tone_spec [T, F], tone_f [F] audio line spectrum 0..2.4 kHz: dB above the local
                                spectral floor, pooled over +-6 Hz and the 4 sub-frames
   rumble_db [T]                audio level, 20..70 Hz (rolling noise), dB
   accel_spec [T, Fa], accel_f  line spectrum of |acceleration|, 0..50 Hz
-  vib_db [T, 2]                |acceleration| level in 2..10 Hz and 10..45 Hz, dB
-  gyro_rms [T]                 log10 of the gyroscope RMS (rad/s)
+  vib_db [T, 2]                |acceleration| level in 2..10 Hz and 10..20 Hz, dB
+  gyro_rms [T]                 log10 of the per-second AC gyroscope RMS (rad/s; 1 s mean subtracted)
   acc_mean, gyro_mean [T, 3]   mean specific force (g) and rotation rate (rad/s), phone axes
+  acc_frame [T, 3]             mean specific force (g) in the gyro frame: axes that don't turn
+                               with the phone (below)
+  frame_q [T, 4]               the phone's attitude in the gyro frame at the second's middle, a
+                               quaternion (x, y, z, w) turning phone axes into the frame's
 
 Only in recordings that have the sensor (absent otherwise, and everything downstream copes):
 
-  baro_alt [T]                 pressure altitude, m (standard atmosphere; the weather shifts it)
   att_q [T, 4]                 iOS's fused attitude as a quaternion (x, y, z, w) turning phone
                                axes into world axes: x magnetic north, y west, z up
+  mag_accuracy [T]             int8 magnetometer calibration accuracy at each second's middle
+                               (-1 uncalibrated, 0 low, 1 medium, 2 high)
 
-    python -m features.frames
+    python -m features.frames [recording-id ...]   # (re)build: these, or every recording;
+                                                   # with the viewer's audio spectrogram (spectrogram.py)
+    python -m features.frames --jobs N [...]       # ... N recordings at a time (default: one per core)
+
+The gyro frame. The accelerometer reads gravity plus what the train does plus what the hand
+does, in the phone's own axes, which turn whenever the phone is moved. Turning each reading
+back by the rotation the gyroscope has measured since the recording started (its rates
+integrated: common/dsp.py integrate_gyro) puts them all in one set of axes that stays put
+however the phone is held, turned over or carried, and only drifts as fast as the gyro's
+errors add up (a few hundredths of a m/s^2 of gravity leaking sideways per minute). In it
+gravity is a near-constant vector and the train's acceleration a horizontal one along the
+track, in a hand as on a table (features/motion.py horizontal(), model/along.py). The gyro's
+bias is taken out first: its median over the recording's quietest seconds (GYRO_QUIET; the
+one thing here that looks ahead).
+
+The same again without looking ahead (`acc_live`, `live_q`: what a phone has at each
+moment, for the model's online filter): where the recording has OS-calibrated
+`device_motion["rot"]`, we track its implied gyro bias (`g - rot`) causally on quiet
+seconds (`live_gyro_rate`) and integrate raw `g` minus that tracked bias — avoiding both
+OS smoothing/timestamp lag during sharp handling knocks and discrete OS recalibration
+plateaus, while still following slow thermal drift. Otherwise the bias is taken from the
+still seconds so far (`still_bias`), which is much the worse at first: the bias is 6 mrad/s,
+a phone carried onto a train isn't still for minutes, and until it is the frame turns by a
+degree every three seconds, which is 0.06 m/s^2 more of gravity leaking sideways every
+second. `live_ok` says from when the frame can be used: always with `device_motion`,
+otherwise once there have been GYRO_STILL_MIN still seconds.
+
+`load` builds what is missing the first time a recording is asked for (`build`).
 """
+
+import argparse
+from pathlib import Path
 
 import numpy as np
 from scipy import ndimage, signal
 
-from common import paths
-from common.dsp import band_prominence, line_prominence, quat_rotate, spectrogram_db
-from common.recording import Recording, load_all
+from common import parallel, paths
+from common.dsp import band_prominence, integrate_gyro, line_prominence, quat_rotate, spectrogram_db
+from common.recording import Recording
+from features import spectrogram
 
 DT = 1.0
 FS = 16000  # audio sample rate used throughout
@@ -40,6 +78,17 @@ IMU_FS = 100
 CHIME_PARTIALS = {"open": (2200.0, 4400.0, 6600.0), "close": (3520.0, 5280.0, 7040.0)}
 CHIME_DB = 12.0  # a partial counts if it is this far above the neighbouring spectrum
 CHIME_MIN_PARTIALS = 2
+# ... unless a tone an octave below is sounding: a 1100 Hz tone's even harmonics land on all
+# three door-open partials (on one ride, a short tone while braking into a stop). The chime
+# itself has nothing at the odd ones. A frame doesn't count if both of these are present.
+CHIME_VETO = {"open": (1100.0, 3300.0), "close": ()}
+# The door-close chime's partials are the 2nd to 4th harmonics of 1760 Hz, and it sounds
+# that fundamental too; a train's horn (approaching a platform) has harmonics that land on
+# 3520 and 5280 but nothing at 1760. A frame counts only if the fundamental is present too
+# (a little: it is often weaker than the partials). Labelled rides: no false close chime
+# before boarding, against 76 s of them without this.
+CHIME_FUNDAMENTAL = {"open": None, "close": 1760.0}
+CHIME_FUNDAMENTAL_DB = 6.0
 CHIME_NWIN, CHIME_HOP = 1024, 256  # 64 ms window, 16 ms hop
 
 TONE_NWIN, TONE_NFFT, TONE_HOP = 4096, 8192, 4000  # 0.26 s window, ~2 Hz bins, 4 per second
@@ -52,7 +101,17 @@ ACC_BG_HZ = 3.0
 ACC_POOL_BINS = 2
 
 RUMBLE_BAND = (20.0, 70.0)  # below the pitch of voices
-VIB_BANDS = ((2.0, 10.0), (10.0, 45.0))
+NEWEST = "live_ok"  # a cache without this array was written by older code: rebuilt (_needs)
+FRAMES_VERSION = 4  # bump when an existing cached array's definition changes (_needs)
+GYRO_QUIET = 0.3  # the gyro's bias is its median over this share of the seconds, those it turned least in
+GYRO_STILL = 0.02  # still_bias: a second with less rotation than this (rad/s rms) shows the bias
+GYRO_STILL_MIN = 10  # ... and after this many of them the bias is known well enough to use the frame
+LIVE_QUIET_RMS = 0.05  # live_gyro_rate: rad/s rms of device_motion["rot"] below which a second is quiet
+LIVE_BIAS_JUMP = 4e-4  # ... ignore a step larger than this (rad/s): false OS recalibration plateau
+LIVE_BIAS_SLEW = 3e-6  # ... max change per quiet second (rad/s): follows thermal drift, damps noise
+# Upper band stops at 20 Hz: above that, some phones' accelerometers roll off sharply
+# and standing floor noise has strong 42..44 Hz peaks.
+VIB_BANDS = ((2.0, 10.0), (10.0, 20.0))
 
 
 def aligned_audio(rec: Recording) -> np.ndarray:
@@ -60,7 +119,9 @@ def aligned_audio(rec: Recording) -> np.ndarray:
     t_first, x = rec.audio(FS)
     x = np.asarray(x)
     shift = int(round(t_first * FS))
-    return np.r_[np.zeros(shift, np.float32), x] if shift >= 0 else x[-shift:]
+    if shift > 0:
+        return np.r_[np.zeros(shift, np.float32), x]
+    return x[-shift:] if shift < 0 else x
 
 
 def uniform_imu(t, x):
@@ -78,55 +139,202 @@ def per_second(values, per_s, T, how=np.mean):
     return how(v.reshape(T, per_s, *v.shape[1:]), axis=1)
 
 
-def band_db(x, fs, band, T):
+def gyro_ac_rms(g: np.ndarray, T: int) -> np.ndarray:
+    """[T] log10 of the per-second AC gyroscope RMS (rad/s): subtracting each second's 3-axis
+    mean removes hardware DC gyro bias and steady train-curve yaw."""
+    var = per_second(g, IMU_FS, T, how=np.var).sum(axis=1)
+    return (0.5 * np.log10(var + 1e-12)).astype(np.float32)
+
+
+def band_db(x, fs, band, T, chunk_s: int = 60):
     sos = signal.butter(4, band, btype="band", fs=fs, output="sos")
-    y = signal.sosfilt(sos, x) ** 2  # causal
-    return 10 * np.log10(per_second(y, fs, T) + 1e-16)
+    zi = np.zeros((sos.shape[0], 2), dtype=np.float64)
+    n_have = min(len(x), T * fs)
+    mean_p = np.empty(T, dtype=np.float64)
+    last_y = 0.0
+    step = chunk_s * fs
+    s = 0
+    for pos in range(0, n_have, step):
+        y, zi = signal.sosfilt(sos, x[pos:min(pos + step, n_have)], zi=zi)  # causal
+        y *= y
+        last_y = float(y[-1])
+        full = len(y) // fs
+        if full:
+            mean_p[s:s + full] = y[:full * fs].reshape(full, fs).mean(axis=1)
+            s += full
+        rem = len(y) - full * fs
+        if rem:
+            mean_p[s] = (float(y[full * fs:].sum()) + (fs - rem) * last_y) / fs
+            s += 1
+    if s < T:
+        mean_p[s:] = last_y
+    return 10 * np.log10(mean_p + 1e-16)
 
 
-def extract(rec: Recording) -> dict:
-    T = int(rec.duration // DT)
+def whole_bias(g: np.ndarray) -> np.ndarray:
+    """[3] the gyro's bias: the median of its samples `g` over the recording's quietest seconds."""
+    energy = per_second((g**2).sum(axis=1), IMU_FS, len(g) // IMU_FS)
+    quiet = np.repeat(energy <= np.quantile(energy, GYRO_QUIET), IMU_FS)
+    return np.median(g[:len(quiet)][quiet], axis=0)
+
+
+def still_bias(g: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """([len(g), 3] the gyro's bias as known at each sample: the median over the still
+    seconds (GYRO_STILL) before the one the sample is in, 0 until there has been one;
+    [seconds] how many still seconds there had been before each)."""
+    n = len(g) // IMU_FS
+    sec = g[:n * IMU_FS].reshape(n, IMU_FS, 3)
+    still = np.sqrt((sec**2).sum(axis=2).mean(axis=1)) < GYRO_STILL
+    med = np.median(sec, axis=1)
+    still_meds = med[still]
+    cnt = np.cumsum(still)
+    bias = np.zeros((n + 1, 3))
+    for t in range(1, n + 1):
+        bias[t] = np.median(still_meds[:cnt[t - 1]], axis=0) if still[t - 1] else bias[t - 1]
+    return np.repeat(bias, IMU_FS, axis=0)[:len(g)], np.r_[0, cnt]
+
+
+def live_gyro_rate(g: np.ndarray, rot: np.ndarray) -> np.ndarray:
+    """[min(len(g), len(rot)), 3] causal bias-corrected rotation rate (rad/s) from raw gyro
+    `g` and OS-calibrated `device_motion["rot"]`, both uniform at IMU_FS.
+
+    Integrates raw `g` minus a causally tracked estimate of the OS's implied bias (g - rot):
+      - Using raw `g` avoids OS smoothing/timestamp lag during sharp handling knocks and
+        discrete OS recalibration plateaus that otherwise tilt the gyro frame.
+      - Requiring two consecutive quiet seconds (RMS of `rot` < LIVE_QUIET_RMS) skips
+        post-handling filter tails and startup edge clamping at t = 0.
+      - Updates are capped at LIVE_BIAS_SLEW per quiet second and gated by LIVE_BIAS_JUMP,
+        following slow thermal drift while rejecting discrete OS bias steps.
+      - Falls back to `rot` until the first qualifying quiet second; updates take effect on
+        the following second so every sample depends strictly on completed past seconds.
+    """
+    n = min(len(g), len(rot))
+    ns = n // IMU_FS
+    out = rot[:n].copy()
+    if ns < 2:
+        return out
+    g_s = g[:ns * IMU_FS].reshape(ns, IMU_FS, 3)
+    r_s = rot[:ns * IMU_FS].reshape(ns, IMU_FS, 3)
+    b_os = g_s.mean(axis=1) - r_s.mean(axis=1)
+    q1 = np.sqrt((r_s**2).sum(axis=2).mean(axis=1)) < LIVE_QUIET_RMS
+    quiet = np.zeros(ns, bool)
+    quiet[1:] = q1[1:] & q1[:-1]
+
+    cur = None
+    for t in range(ns):
+        if cur is not None:
+            out[t * IMU_FS:(t + 1) * IMU_FS] = g_s[t] - cur
+        if quiet[t]:
+            if cur is None:
+                cur = b_os[t].copy()
+            else:
+                diff = b_os[t] - cur
+                if float(np.linalg.norm(diff)) <= LIVE_BIAS_JUMP:
+                    cur = cur + np.clip(diff, -LIVE_BIAS_SLEW, LIVE_BIAS_SLEW)
+    if cur is not None and ns * IMU_FS < n:
+        out[ns * IMU_FS:n] = g[ns * IMU_FS:n] - cur
+    return out
+
+
+def gyro_frame(a: np.ndarray, rate: np.ndarray, T: int) -> tuple[np.ndarray, np.ndarray]:
+    """([T, 3] per-second mean of the accelerometer's readings `a` turned into the gyro frame,
+    [T, 4] the phone's attitude in it at each second's middle), from uniform IMU_FS samples
+    of the accelerometer and of the rotation rate (`rate`, rad/s, its bias taken out)."""
+    n = min(len(a), len(rate))
+    q = integrate_gyro(rate[:n], IMU_FS)
+    mid = np.minimum(np.arange(T) * IMU_FS + IMU_FS // 2, n - 1)
+    return per_second(quat_rotate(q, a[:n]), IMU_FS, T), q[mid]
+
+
+def _extract_audio(x: np.ndarray, T: int) -> dict:
     out = {}
-    x = aligned_audio(rec)
 
-    f, db = spectrogram_db(x, FS, CHIME_NWIN, CHIME_HOP)
-    per_s = FS // CHIME_HOP  # 62.5 -> use exact frame times instead
-    frame_of = ((np.arange(db.shape[1]) * CHIME_HOP + CHIME_NWIN / 2) / FS).astype(int)
-    for name, partials in CHIME_PARTIALS.items():
-        prom = np.array([band_prominence(db, f, fc) for fc in partials])
-        on = (prom > CHIME_DB).sum(axis=0) >= CHIME_MIN_PARTIALS
-        frac = np.bincount(frame_of, on, minlength=T)[:T] / np.maximum(np.bincount(frame_of, minlength=T)[:T], 1)
-        out[f"{name}_chime"] = frac.astype(np.float32)
+    n_chime = max(0, (len(x) - CHIME_NWIN) // CHIME_HOP + 1)
+    counts = np.zeros(T, np.int64)
+    hits = {name: np.zeros(T, np.int64) for name in CHIME_PARTIALS}
+    chunk_chime = 4096  # ~65 s (~35 MB scratch instead of ~2.5 GB for a full recording)
+    for i0 in range(0, n_chime, chunk_chime):
+        i1 = min(i0 + chunk_chime, n_chime)
+        seg = x[i0 * CHIME_HOP:(i1 - 1) * CHIME_HOP + CHIME_NWIN]
+        f, db = spectrogram_db(seg, FS, CHIME_NWIN, CHIME_HOP)
+        frame_of = ((np.arange(i0, i1) * CHIME_HOP + CHIME_NWIN / 2) / FS).astype(int)
+        counts += np.bincount(frame_of, minlength=T)[:T]
+        for name, partials in CHIME_PARTIALS.items():
+            prom = np.array([band_prominence(db, f, fc) for fc in partials])
+            on = (prom > CHIME_DB).sum(axis=0) >= CHIME_MIN_PARTIALS
+            if CHIME_VETO[name] and on.any():
+                hit = np.flatnonzero(on)
+                sub = db[:, hit]
+                on[hit] &= ~np.all([band_prominence(sub, f, fc) > CHIME_DB for fc in CHIME_VETO[name]], axis=0)
+            if CHIME_FUNDAMENTAL[name] and on.any():
+                hit = np.flatnonzero(on)
+                on[hit] &= band_prominence(db[:, hit], f, CHIME_FUNDAMENTAL[name]) > CHIME_FUNDAMENTAL_DB
+            hits[name] += np.bincount(frame_of[on], minlength=T)[:T]
+    for name in CHIME_PARTIALS:
+        out[f"{name}_chime"] = (hits[name] / np.maximum(counts, 1)).astype(np.float32)
 
-    f, db = spectrogram_db(x, FS, TONE_NWIN, TONE_HOP, TONE_NFFT)
-    keep = f <= TONE_FMAX
-    prom = line_prominence(db[keep], f[keep], TONE_BG_HZ)
-    prom = ndimage.maximum_filter1d(prom, 2 * TONE_POOL_BINS + 1, axis=0)
-    out["tone_spec"] = per_second(prom.T, FS // TONE_HOP, T).astype(np.float16)
-    out["tone_f"] = f[keep]
+    sub_per_s = FS // TONE_HOP
+    n_tone = max(0, (len(x) - TONE_NWIN) // TONE_HOP + 1)
+    n_need = T * sub_per_s
+    n_use = min(n_tone, n_need)
+    f_all = np.fft.rfftfreq(TONE_NFFT, 1.0 / FS)
+    keep = f_all <= TONE_FMAX
+    tone_f = f_all[keep]
+    tone_spec = np.empty((T, len(tone_f)), dtype=np.float16)
+    chunk_tone = 64 * sub_per_s  # 64 s
+    for i0 in range(0, n_use, chunk_tone):
+        i1 = min(i0 + chunk_tone, n_use)
+        seg = x[i0 * TONE_HOP:(i1 - 1) * TONE_HOP + TONE_NWIN]
+        f, db = spectrogram_db(seg, FS, TONE_NWIN, TONE_HOP, TONE_NFFT)
+        tone_f = f[keep]
+        prom = line_prominence(db[keep], tone_f, TONE_BG_HZ)
+        prom = ndimage.maximum_filter1d(prom, 2 * TONE_POOL_BINS + 1, axis=0)
+        pT = prom.T
+        if i1 == n_use and n_use < n_need:
+            pT = np.r_[pT, np.repeat(pT[-1:], n_need - n_use, axis=0)]
+        s0 = i0 // sub_per_s
+        s1 = s0 + len(pT) // sub_per_s
+        tone_spec[s0:s1] = pT.reshape(s1 - s0, sub_per_s, len(tone_f)).mean(axis=1).astype(np.float16)
+    out["tone_spec"] = tone_spec
+    out["tone_f"] = tone_f
     out["rumble_db"] = band_db(x, FS, RUMBLE_BAND, T).astype(np.float32)
+    return out
 
+
+def _extract_imu(rec: Recording, T: int) -> dict:
+    out = {}
     ta, a = rec.accel
     tg, g = rec.gyro
     a, g = uniform_imu(ta, a), uniform_imu(tg, g)
+    rec.__dict__.pop("accel", None)
+    rec.__dict__.pop("gyro", None)
     mag = np.linalg.norm(a, axis=1)
     # 5.12 s windows centred on each frame's middle
     pad = ACC_NWIN // 2 - IMU_FS // 2
-    f, db = spectrogram_db(np.r_[np.full(pad, mag[0]), mag - 0, np.full(ACC_NWIN, mag[-1])] - mag.mean(),
+    end_pad = max(ACC_NWIN, T * IMU_FS - len(mag) + ACC_NWIN)
+    f, db = spectrogram_db(np.r_[np.full(pad, mag[0]), mag - 0, np.full(end_pad, mag[-1])] - mag.mean(),
                            IMU_FS, ACC_NWIN, IMU_FS, ACC_NFFT)
     prom = line_prominence(db, f, ACC_BG_HZ)
     prom = ndimage.maximum_filter1d(prom, 2 * ACC_POOL_BINS + 1, axis=0)
     out["accel_spec"] = prom.T[:T].astype(np.float16)
     out["accel_f"] = f
     out["vib_db"] = np.stack([band_db(mag, IMU_FS, b, T) for b in VIB_BANDS], axis=1).astype(np.float32)
-    out["gyro_rms"] = (0.5 * np.log10(per_second((g**2).sum(axis=1), IMU_FS, T) + 1e-12)).astype(np.float32)
+    out["gyro_rms"] = gyro_ac_rms(g, T)
     out["acc_mean"] = per_second(a, IMU_FS, T).astype(np.float32)
     out["gyro_mean"] = per_second(g, IMU_FS, T).astype(np.float32)
+    acc_frame, frame_q = gyro_frame(a, g - whole_bias(g), T)
+    out["acc_frame"], out["frame_q"] = acc_frame.astype(np.float32), frame_q.astype(np.float32)
+    if rec.has("device_motion"):
+        rot = uniform_imu(rec.device_motion["t"], rec.device_motion["rot"])
+        live, ok = live_gyro_rate(g, rot), np.ones(T, bool)
+    else:
+        bias, n_still = still_bias(g)
+        live = g - bias
+        ok = np.r_[n_still, np.repeat(n_still[-1:], T)][:T] >= GYRO_STILL_MIN
+    acc_live, live_q = gyro_frame(a, live, T)
+    out["acc_live"], out["live_q"], out["live_ok"] = acc_live.astype(np.float32), live_q.astype(np.float32), ok
     # optional sensors (newer recordings); absent keys = sensor not recorded
     centres = np.arange(T) + 0.5
-    if rec.has("baro"):
-        tb, p_kpa, _ = rec.baro
-        out["baro_alt"] = np.interp(centres, tb, 44330.0 * (1 - (p_kpa / 101.325) ** 0.1903)).astype(np.float32)
     if rec.has("device_motion"):
         dm = rec.device_motion
         i = np.clip(np.searchsorted(dm["t"], centres), 0, len(dm["t"]) - 1)  # the sample at each second's middle
@@ -137,20 +345,107 @@ def extract(rec: Recording) -> dict:
         if down > quat_rotate(q * [-1, -1, -1, 1], dm["gravity"][i])[:, 2].mean():
             q = q * [-1, -1, -1, 1]
         out["att_q"] = q.astype(np.float32)
+        out["mag_accuracy"] = np.rint(dm["mag_accuracy"][i]).astype(np.int8)
+        rec.__dict__.pop("device_motion", None)
+    return out
+
+
+def extract(rec: Recording, x: np.ndarray | None = None) -> dict:
+    """x: the recording's aligned_audio(), if already decoded."""
+    T = int(rec.duration // DT)
+    out = _extract_audio(aligned_audio(rec) if x is None else x, T)
+    out.update(_extract_imu(rec, T))
     for k, v in out.items():
         assert k.endswith("_f") or len(v) == T, (k, v.shape, T)
     return out
 
 
-def load(rid: str) -> dict:
-    return dict(np.load(paths.derived("features", f"{rid}.frames.npz")))
+def path(rid: str) -> Path:
+    return paths.derived("features", f"{rid}.frames.npz")
+
+
+def build(rid: str, recompute: bool = False) -> None:
+    """Write what is drawn from the recording itself, where it isn't there yet: its frames
+    (when missing, or `recompute`) and the viewer's audio spectrogram (spectrogram.py; also
+    when drawn with other settings). The audio is decoded once for both, and freed before
+    the IMU streams are loaded."""
+    need_frames, need_spec = _needs(rid, recompute)
+    if not (need_frames or need_spec):
+        return
+    rec = Recording(rid)
+    x = aligned_audio(rec)
+    if need_spec:
+        spectrogram.write(rid, x, FS)
+    if need_frames:
+        T = int(rec.duration // DT)
+        out = _extract_audio(x, T)
+        del x
+        out.update(_extract_imu(rec, T))
+        for k, v in out.items():
+            assert k.endswith("_f") or len(v) == T, (k, v.shape, T)
+        np.savez_compressed(path(rid), **out, _version=np.int32(FRAMES_VERSION))
+
+
+def _needs(rid: str, recompute: bool) -> tuple[bool, bool]:
+    """Whether `build` has to write the frames (missing, or cached before the newest
+    measurement here existed), and the spectrogram."""
+    if recompute or not path(rid).exists():
+        stale = True
+    else:
+        with np.load(path(rid)) as z:
+            keys = set(z.files)
+            ver = int(z["_version"]) if "_version" in keys else 0
+        stale = (ver != FRAMES_VERSION or NEWEST not in keys
+                 or ("att_q" in keys and "mag_accuracy" not in keys) or "baro_alt" in keys)
+    return stale, recompute or not spectrogram.current(rid)
+
+
+def build_all(ids, recompute: bool = False, jobs: int = 1) -> None:
+    """`build` each recording that needs it, `jobs` at a time in worker processes (1: here,
+    one after the other). Each worker holds one recording's decoded audio at a time."""
+    todo = [rid for rid in ids if any(_needs(rid, recompute))]
+    if not todo:
+        return
+    jobs = min(jobs, len(todo))
+    print(f"building features of {len(todo)} recording(s)" + (f", {jobs} at a time" if jobs > 1 else ""),
+          flush=True)
+    if jobs == 1:
+        for rid in todo:
+            build(rid, recompute)
+            print(f"  {rid}", flush=True)
+        return
+    with parallel.pool(jobs) as ex:
+        for rid, _ in zip(todo, ex.map(build, todo, [recompute] * len(todo))):
+            print(f"  {rid}", flush=True)
+
+
+def load(rid: str, check: bool = True, exclude: tuple[str, ...] = ()) -> dict:
+    """A recording's frames, built first if they (or its spectrogram) aren't there yet."""
+    if check:
+        build(rid)
+    skip = set(exclude) | {"_version"}
+    with np.load(path(rid)) as z:
+        return {k: z[k] for k in z.files if k not in skip}
+
+
+def load_array(rid: str, key: str) -> np.ndarray:
+    """Load one array from a recording's cached frames."""
+    with np.load(path(rid)) as z:
+        return z[key]
 
 
 def main():
-    for rec in load_all():
-        out = extract(rec)
-        np.savez_compressed(paths.derived("features", f"{rec.id}.frames.npz"), **out)
-        print(rec.id, {k: v.shape for k, v in out.items()})
+    ap = argparse.ArgumentParser()
+    ap.add_argument("ids", nargs="*", help="recordings to rebuild (default: every recording)")
+    ap.add_argument("--jobs", type=int, default=parallel.default_jobs(),
+                    help="recordings built at once (default: one per core); 1 builds them here, without workers")
+    args = ap.parse_args()
+    if args.jobs < 1:
+        raise SystemExit("--jobs: at least 1")
+    ids = args.ids or paths.recording_ids()
+    build_all(ids, recompute=True, jobs=args.jobs)
+    for rid in ids:
+        print(rid, {k: v.shape for k, v in load(rid).items()})
 
 
 if __name__ == "__main__":

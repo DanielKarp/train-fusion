@@ -2,7 +2,6 @@ import AVFoundation
 import Foundation
 import Observation
 import simd
-import zlib
 
 /// What a screen shows: the latest belief.
 @MainActor
@@ -10,20 +9,30 @@ import zlib
 final class InferenceStore {
     private(set) var belief: Belief?
     var message: String?
+    /// The acceleration dial between beliefs: fed by whatever feeds the engine.
+    nonisolated let dial = LiveDial()
 
     func publish(_ beliefs: [Belief]) {
-        if let last = beliefs.last { belief = last }
+        if let last = beliefs.last {
+            belief = last
+            dial.believe(last.accelDial)
+        }
     }
 
-    func reset() {
+    /// dial: false when whoever feeds the dial has started it over already (a replay).
+    func reset(dial: Bool = true) {
         belief = nil
         message = nil
+        if dial { self.dial.reset() }
     }
 }
 
 enum SharedModel {
-    /// Loaded once (a quarter of a megabyte of JSON).
+    /// Loaded once (about a megabyte of JSON).
     static let result = Result { try Model.load() }
+    /// The timetable the app was built with (gtfs.json, from app/export.py), loaded once;
+    /// nil if it isn't in the bundle: the station layer then knows no stop patterns.
+    static let schedule: Schedule? = Bundle.main.url(forResource: "gtfs", withExtension: "json").flatMap { try? Schedule.load($0) }
 }
 
 /// Inference alongside a recording in progress. The sensor callbacks only append to
@@ -31,6 +40,7 @@ enum SharedModel {
 /// model for whatever seconds are complete, and publishes the newest belief.
 final class LiveInference: @unchecked Sendable {
     private let store: InferenceStore
+    private let dial: LiveDial
     private let t0: Double
     private let queue = DispatchQueue(label: "inference", qos: .utility)
     private let lock = NSLock()
@@ -40,17 +50,18 @@ final class LiveInference: @unchecked Sendable {
     private var audio: [(t: Double?, x: [Float])] = []
     private var accel: [(Double, SIMD3<Double>)] = []
     private var gyro: [(Double, SIMD3<Double>)] = []
-    private var baro: [(Double, Double)] = []
-    private var attitude: [(Double, simd_quatd, SIMD3<Double>)] = []
+    private var fused: [(t: Double, q: Quat, rate: SIMD3<Double>, gravity: SIMD3<Double>, accuracy: Int)] = []
     private var badAudio = false
 
     @MainActor
-    init(store: InferenceStore, startedUptime: Double) {
+    init(store: InferenceStore, startedUptime: Double, startedUnix: Double) {
         self.store = store
+        dial = store.dial
         t0 = startedUptime
         store.reset()
         switch SharedModel.result {
-        case .success(let model): engine = InferenceEngine(model: model)
+        case .success(let model):
+            engine = InferenceEngine(model: model, timetable: Schedule.timetable(SharedModel.schedule, startedUnix: startedUnix, model: model))
         case .failure(let error): store.message = "No model: \(error.localizedDescription)"
         }
         guard engine != nil else { return }
@@ -80,6 +91,7 @@ final class LiveInference: @unchecked Sendable {
     }
 
     func accel(_ t: Double, _ x: Double, _ y: Double, _ z: Double) {
+        dial.addAccel(t - t0, SIMD3(x, y, z))
         lock.lock(); accel.append((t - t0, SIMD3(x, y, z))); lock.unlock()
     }
 
@@ -87,12 +99,11 @@ final class LiveInference: @unchecked Sendable {
         lock.lock(); gyro.append((t - t0, SIMD3(x, y, z))); lock.unlock()
     }
 
-    func baro(_ t: Double, kPa: Double) {
-        lock.lock(); baro.append((t - t0, kPa)); lock.unlock()
-    }
-
-    func attitude(_ t: Double, _ q: simd_quatd, gravity: SIMD3<Double>) {
-        lock.lock(); attitude.append((t - t0, q, gravity)); lock.unlock()
+    /// One sample of iOS's device motion: attitude (x, y, z, w), rotation rate with the
+    /// gyro's bias out, gravity, and the magnetometer's calibration accuracy.
+    func deviceMotion(_ t: Double, attitude: Quat, rotationRate: SIMD3<Double>, gravity: SIMD3<Double>, magAccuracy: Int) {
+        dial.addRate(t - t0, rotationRate)
+        lock.lock(); fused.append((t - t0, attitude, rotationRate, gravity, magAccuracy)); lock.unlock()
     }
 
     // MARK: on the inference queue
@@ -100,16 +111,15 @@ final class LiveInference: @unchecked Sendable {
     private func pump() {
         guard let engine else { return }
         lock.lock()
-        let (a, ac, gy, ba, at, bad) = (audio, accel, gyro, baro, attitude, badAudio)
+        let (a, ac, gy, fu, bad) = (audio, accel, gyro, fused, badAudio)
         audio.removeAll(keepingCapacity: true); accel.removeAll(keepingCapacity: true); gyro.removeAll(keepingCapacity: true)
-        baro.removeAll(keepingCapacity: true); attitude.removeAll(keepingCapacity: true)
+        fused.removeAll(keepingCapacity: true)
         lock.unlock()
         let f = engine.features
         for chunk in a { chunk.x.withUnsafeBufferPointer { f.addAudio48k($0, at: chunk.t) } }
         for s in ac { f.addAccel(s.0, s.1) }
         for s in gy { f.addGyro(s.0, s.1) }
-        for s in ba { f.addBaro(s.0, kPa: s.1) }
-        for s in at { f.addAttitude(s.0, s.1, gravity: s.2) }
+        for s in fu { f.addDeviceMotion(s.t, attitude: s.q, rotationRate: s.rate, gravity: s.gravity, magAccuracy: s.accuracy) }
         let beliefs = engine.process()
         let store = store
         if !beliefs.isEmpty || bad {
@@ -175,13 +185,13 @@ final class ReplayPlayer {
         control.paused = false
         control.speed = speed > 0 ? speed : nil
         _ = control.takeCommand()
-        let control = control
+        let (control, dial) = (control, store.dial)
         task = Task.detached(priority: .utility) { [weak self] in
             do {
-                try await Replay.run(recording, control: control, dump: dump) { update in
+                try await Replay.run(recording, control: control, dump: dump, dial: dial) { update in
                     await MainActor.run {
                         guard let self, self.recording?.id == recording.id else { return }
-                        if update.restarted { self.store.reset() }
+                        if update.restarted { self.store.reset(dial: false) }
                         self.store.publish(update.beliefs)
                         self.position = update.second
                         self.atEnd = update.atEnd
@@ -207,10 +217,10 @@ final class ReplayPlayer {
         }
     }
 
-    /// Skip to the next door opening the model hears (or the end of the recording).
+    /// Skip to the next stop the model finds (or the end of the recording).
     func nextStop() { control.send(.nextStop) }
 
-    /// Back to the latest door opening before now (or the beginning).
+    /// Back to the latest stop before now (or the beginning).
     func previousStop() { control.send(.previousStop) }
 
     /// Leave replay altogether.
@@ -223,8 +233,6 @@ final class ReplayPlayer {
 }
 
 enum Replay {
-    struct Failure: LocalizedError { let errorDescription: String? }
-
     struct Update: Sendable {
         var beliefs: [Belief]
         var second: Int
@@ -237,23 +245,30 @@ enum Replay {
     /// Runs until cancelled: plays to the end at the control's speed, obeys its commands,
     /// and at the end waits for more. The model only runs forwards, so going back means
     /// starting over and running flat out to the place (a whole ride takes a few seconds).
-    static func run(_ recording: Recording, control: ReplayControl, dump: Bool,
+    static func run(_ recording: Recording, control: ReplayControl, dump: Bool, dial: LiveDial? = nil,
                     report: (Update) async -> Void) async throws {
         let model = try SharedModel.result.get()
         let source: ReplaySource = try isSample(recording.url) ? SampleRide(model: model) : FileSource(recording.url)
         let duration = source.duration
 
-        var out: FileHandle?
-        if dump {
-            let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("replay_dump")
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let url = folder.appendingPathComponent("\(recording.id).jsonl")
-            FileManager.default.createFile(atPath: url.path, contents: nil)
-            out = try FileHandle(forWritingTo: url)
+        // -causal, -exact: without what the pipeline has differently, to compare (app/compare.py)
+        let arguments = ProcessInfo.processInfo.arguments
+        let options: InferenceEngine.Options = arguments.contains("-exact") ? .exact : arguments.contains("-causal") ? .causal : .init()
+        let out = try dump ? ReplayDump(
+            folder: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("replay_dump"),
+            id: recording.id) : nil
+        func makeEngine() -> InferenceEngine {
+            let engine = InferenceEngine(model: model, options: options, deviceMotion: source.deviceMotion,
+                                         timetable: Schedule.timetable(SharedModel.schedule, startedUnix: source.startedUnix, model: model))
+            out?.attach(engine)
+            if let dial {
+                engine.features.onAccel = { dial.addAccel($0, $1) }
+                engine.features.onRotationRate = { dial.addRate($0, $1) }
+            }
+            return engine
         }
-        defer { try? out?.close() }
 
-        var engine = InferenceEngine(model: model)
+        var engine = makeEngine()
         var second = 0
         var unsent: [Belief] = []
         var restarted = false
@@ -262,7 +277,8 @@ enum Replay {
         var target: Target?  // running flat out towards this
 
         func restart() {
-            engine = InferenceEngine(model: model)
+            engine = makeEngine()
+            dial?.reset()
             source.rewind()
             (second, stops) = (0, 0)
             unsent.removeAll()
@@ -294,6 +310,8 @@ enum Replay {
             }
             let tick = Clock.uptime()
             source.feed(second, into: engine.features)
+            // the dial shows this second's samples over the time the second is given
+            dial?.play(from: Double(second), until: Double(second + 1), at: tick, speed: target == nil ? control.speed : nil)
             second += 1
 
             while let b = engine.processNext() {
@@ -302,7 +320,7 @@ enum Replay {
                     stops = b.stops
                     if b.second > (stopTimes.last ?? -1) { stopTimes.append(b.second) }
                 }
-                if let out, let fr = engine.lastFrame { out.write(dumpLine(b, fr, engine.lastAccel, engine.lastAccelSpec)) }
+                out?.write(b, engine)
             }
             var arrived = false
             switch target {
@@ -335,125 +353,5 @@ enum Replay {
         guard let meta = (try? JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("meta.json")))) as? [String: Any]
         else { return false }
         return meta["sample"] as? Bool == true
-    }
-
-    private static func dumpLine(_ b: Belief, _ f: Frame, _ accel: InferenceEngine.Accel?, _ late: (second: Int, spec: [Float])?) -> Data {
-        var o: [String: Any] = [
-            "n": b.second, "v": b.speedMean, "v_sd": b.speedSd, "mode": b.modeP, "phone": b.phoneP,
-            "dist": b.distanceSinceStop, "stops": b.stops, "legs": b.legs,
-            "stations": b.stations.map { ["name": $0.name, "south": $0.southbound, "p": $0.p] as [String: Any] },
-            "stop_log": b.stopLog.map { ["opened": $0.opened, "closed": $0.closed ?? NSNull(), "station": $0.station ?? NSNull()] as [String: Any] },
-            "open_chime": f.openChime, "close_chime": f.closeChime, "rumble_db": f.rumbleDb,
-            "vib_low": f.vibDb[0], "vib_high": f.vibDb[1], "gyro_rms": f.gyroRms,
-            "acc_mean": [f.accMean.x, f.accMean.y, f.accMean.z],
-            "tone_spec": [150, 300, 475, 700].map { f.toneSpec[$0] },
-        ]
-        // the accelerometer spectrum is for an earlier second than the rest of the line
-        if let late { o["accel_n"] = late.second; o["accel_spec"] = [100, 250, 500].map { late.spec[$0] } }
-        if let alt = f.baroAlt { o["baro_alt"] = alt }
-        if let e = b.toneEvidence { o["tone_ev"] = e }
-        if let e = b.wheelEvidence { o["wheel_ev"] = e }
-        if let accel { o["a_long"] = accel.a; o["a_sign"] = accel.sign; o["a_offset"] = accel.offset }
-        var data = (try? JSONSerialization.data(withJSONObject: o)) ?? Data()
-        data.append(0x0A)
-        return data
-    }
-}
-
-/// Where a replay's sensor streams come from: a recording's files, or the sample ride.
-protocol ReplaySource: AnyObject {
-    /// Seconds.
-    var duration: Double { get }
-    /// Feed one second of every stream (seconds are asked for in order from 0, and again
-    /// from 0 after `rewind`).
-    func feed(_ second: Int, into f: FeatureExtractor)
-    func rewind()
-}
-
-/// A recording's files: its audio and the sensors' .csv.gz.
-final class FileSource: ReplaySource {
-    let duration: Double
-    private let t0: Double, audioStart: Double
-    private let file: AVAudioFile
-    private let buffer: AVAudioPCMBuffer
-    private let accel: [Double], gyro: [Double], baro: [Double], fused: [Double]
-    private var (ia, ig, ib, ifu) = (0, 0, 0, 0)
-
-    init(_ dir: URL) throws {
-        guard let meta = (try? JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("meta.json")))) as? [String: Any],
-              let t0 = meta["started_uptime_s"] as? Double,
-              let segment = ((meta["audio"] as? [String: Any])?["segments"] as? [[String: Any]])?.first,
-              let name = segment["file"] as? String, let audioStart = segment["first_frame_uptime_s"] as? Double
-        else { throw Replay.Failure(errorDescription: "This recording's meta.json is incomplete.") }
-        (self.t0, self.audioStart) = (t0, audioStart)
-        duration = ((meta["ended_uptime_s"] as? Double) ?? t0) - t0
-        file = try AVAudioFile(forReading: dir.appendingPathComponent(name))
-        guard file.processingFormat.sampleRate == 48000,
-              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 48000)
-        else { throw Replay.Failure(errorDescription: "Replay needs 48 kHz audio.") }
-        self.buffer = buffer
-        accel = GzipCSV.read(dir.appendingPathComponent("accel.csv.gz"), columns: [0, 1, 2, 3])
-        gyro = GzipCSV.read(dir.appendingPathComponent("gyro.csv.gz"), columns: [0, 1, 2, 3])
-        baro = GzipCSV.read(dir.appendingPathComponent("baro.csv.gz"), columns: [0, 1])
-        fused = GzipCSV.read(dir.appendingPathComponent("device_motion.csv.gz"), columns: [0, 1, 2, 3, 4, 8, 9, 10])
-    }
-
-    func rewind() {
-        file.framePosition = 0
-        (ia, ig, ib, ifu) = (0, 0, 0, 0)
-    }
-
-    func feed(_ second: Int, into f: FeatureExtractor) {
-        buffer.frameLength = 0
-        try? file.read(into: buffer, frameCount: 48000)
-        if buffer.frameLength > 0, let data = buffer.floatChannelData {
-            f.addAudio48k(UnsafeBufferPointer(start: data[0], count: Int(buffer.frameLength)),
-                          at: second == 0 ? audioStart - t0 : nil)
-        }
-        let until = t0 + Double(second + 1)
-        while ia < accel.count / 4, accel[4 * ia] < until {
-            f.addAccel(accel[4 * ia] - t0, SIMD3(accel[4 * ia + 1], accel[4 * ia + 2], accel[4 * ia + 3])); ia += 1
-        }
-        while ig < gyro.count / 4, gyro[4 * ig] < until {
-            f.addGyro(gyro[4 * ig] - t0, SIMD3(gyro[4 * ig + 1], gyro[4 * ig + 2], gyro[4 * ig + 3])); ig += 1
-        }
-        while ib < baro.count / 2, baro[2 * ib] < until { f.addBaro(baro[2 * ib] - t0, kPa: baro[2 * ib + 1]); ib += 1 }
-        while ifu < fused.count / 8, fused[8 * ifu] < until {
-            let r = 8 * ifu
-            f.addAttitude(fused[r] - t0, simd_quatd(ix: fused[r + 1], iy: fused[r + 2], iz: fused[r + 3], r: fused[r + 4]),
-                          gravity: SIMD3(fused[r + 5], fused[r + 6], fused[r + 7]))
-            ifu += 1
-        }
-    }
-}
-
-enum GzipCSV {
-    /// The chosen columns of a numeric .csv.gz (header skipped), row after row in one flat
-    /// array. A missing file gives an empty array (older recordings lack some sensors).
-    static func read(_ url: URL, columns: [Int]) -> [Double] {
-        guard let file = gzopen(url.path, "rb") else { return [] }
-        defer { gzclose(file) }
-        var out: [Double] = []
-        var line = [CChar](repeating: 0, count: 1024)
-        var first = true
-        let last = columns.max() ?? 0
-        while gzgets(file, &line, Int32(line.count)) != nil {
-            if first { first = false; continue }
-            line.withUnsafeBufferPointer { p in
-                var cursor = p.baseAddress!
-                var col = 0, want = 0
-                while col <= last, cursor.pointee != 0, cursor.pointee != 10 {
-                    var end: UnsafeMutablePointer<CChar>?
-                    let v = strtod(cursor, &end)
-                    guard let e = end, e != cursor else { break }
-                    if want < columns.count, columns[want] == col { out.append(v); want += 1 }
-                    cursor = UnsafePointer(e)
-                    if cursor.pointee == 44 { cursor += 1 }
-                    col += 1
-                }
-                if want < columns.count { out.removeLast(want) }  // a cut-off last line
-            }
-        }
-        return out
     }
 }

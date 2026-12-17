@@ -13,7 +13,8 @@ Recording carries on with the app in the background and the phone locked.
 
 The recordings are used by [phone-sensor-fusion/](../phone-sensor-fusion/README.md), which infers the
 train's stops, speed and position from them. `just sync-recordings` downloads them to
-`data/recordings/raw/<bucket dir>/` (and syncs their labels, `data/recordings/labels/`, both ways).
+`~/data/train-fusion/recordings/raw/<bucket dir>/`, shared by every worktree (and syncs their
+labels, `recordings/labels/` there, both ways).
 The bucket dir is the recording id plus the backend's suffix, `<id>-<8 hex>`, for uploads
 made since uploads went through the backend; plain `<id>` for older ones.
 
@@ -35,7 +36,7 @@ Three, behind a tab bar:
   it goes into `meta.json` and the model doesn't use it). When a recording is being
   replayed it has two lines: a progress bar with elapsed / total time and which recording
   it is; and previous stop, play / pause, next stop and the replay speed (1× to 64×, or as
-  fast as it goes). "Stop" means a door opening the model heard; with none left in that
+  fast as it goes). "Stop" means a stop the model found (below); with none left in that
   direction the buttons go to the beginning or the end. The model only runs forwards, so
   going back replays from the start, flat out, to the place (a second or two). Tapping the
   Measure tab again leaves replay.
@@ -43,22 +44,23 @@ Three, behind a tab bar:
   The beliefs are shown for a rider, not a statistician, in four compact cards. Each
   keeps its size whether or not it has anything to show yet (a greyed-out skeleton stands
   in), so the screen doesn't jump as fixes arrive:
-  1. one line for what the train is doing: "Listening for door to start tracking…" until
-     the first door chime (before that the model can't tell a platform from a train), then
-     the speed with its 90 % interval and the acceleration over the last 3 s (always
-     m/s²), or the doors' state, or "Train stopped";
+  1. one line for what the train is doing: "Listening for door chimes…" until the first
+     door chime, opening or closing (before that the model can't tell a platform from a
+     train), then the speed with its 90 % interval and an arrow for the most likely of
+     braking (red, down), coasting (blue, level) and accelerating (green, up), or the
+     doors' state, or "Train stopped";
   2. where it is: north- or southbound, the last station and the next with the train
      between them and the distance from each, and how sure it is in a word, with the
      runner-up segment beside it while it isn't confident. Once the doors have opened at a
      station the line slides to show the train at that station, between the one before and
      the one after, without distances; when the train is clearly moving again it slides
      back to the two-station view;
-  3. the last four stops, newest first: station, and when the doors opened and closed (the
-     start of each chime). Stations are named by working back from the current fix along
-     the measured leg lengths, so the table stays a skeleton until the fix is confident;
-  4. icons for how good the information is: the phone (lying still / held / being moved),
+  3. icons for how good the information is: the phone (lying still / held / being moved),
      the motor tone, the along-track acceleration, and the wheel vibration. Green good,
-     yellow fair, red missing, grey not in play. Tap for each one's state and a number.
+     yellow fair, red missing, grey not in play. Tap for each one's state and a number;
+  4. the last four stops, newest first: station, and when the doors opened and closed (the
+     start of each chime). Stations are named by working back from the current fix along
+     the measured leg lengths, so the table stays a skeleton until the fix is confident.
 - **Settings**: miles and mph, or kilometres and km/h; **Phone Data**: Keep Recordings
   (None, Last 3, All); **Sharing**: Measurements (Ask, Always, or Never),
   Recordings (Ask or Never), and Delete Shared Data, a screen of its own
@@ -99,39 +101,89 @@ While recording, the app runs `phone-sensor-fusion`'s model on the live sensors 
 its belief about the last second, using only the past: speed (a number and the whole
 distribution), what the train is doing (moving, or where in the stop cycle), what the phone
 is doing (resting / held / handled), and where on the line it thinks it is (station and
-direction after each door opening, and distance since).
+direction after each stop, and distance since). Nothing is shown until a door chime, opening
+or closing, has been heard: before that the phone may not be on a train at all.
 
 The belief is about the second that has just ended. One measurement arrives late: the
 accelerometer's line spectrum (wheel-rotation lines) uses a 5 s window centred on its
 second, so it is ~3 s behind. The engine therefore keeps a *settled* belief, 3 s back, that
 has every measurement, and each second steps a copy of it forward through the seconds
 since with everything else that is already in; that copy is what is shown. Stops, leg
-distances and the station layer advance with the settled belief, so a door opening shows
-at once as "door-open chime" but is counted, and the station updated, about 3 s later.
+distances and the station layer advance with the settled belief.
+
+Stops and stations are the pipeline's, run as it runs them causally
+(`phone-sensor-fusion/model/stations.py`, `localise(causal=True)`): the first stop is when
+a door chime has been heard for a second; after it, a stop is counted once the train has
+stood for 10 s after moving for 20 s, whatever the doors do. At each stop the filter's
+beliefs since the first stop are smoothed given everything up to then (a backward pass),
+and the station layer is run again over every stop so far on the speeds that gives. Any stop
+may be false (a hold at a signal): the layer says how likely each was at a station, and
+names each stop after the most likely explanation of them all. Between stops the position is
+the last real stop's station plus the distance since.
 
 `ios/TrainRecorder/Inference/` is a Swift re-implementation: `Features.swift` (per-second
-measurements, with Accelerate for the FFTs), `Engine.swift` (phone state, along-track
-acceleration, the HMM's forward step, distance, and the station layer), `Drivers.swift`
-(live and replay). The fitted model and the track come from `model.json` in the bundle,
-written by `just ios-model`. Nothing else is shared with the Python code, on purpose (see
+measurements, with Accelerate for the FFTs), `Along.swift` (the along-track acceleration's
+tracker), `Rumble.swift` (the rumble's gain offset, learnt as the ride goes), `Engine.swift`
+(phone state, the HMM's forward step, stops, the smoothing at each stop), `Heading.swift` (the compass heading of travel), `Stations.swift` (the station
+layer), `Patterns.swift` (the stop patterns it weighs, from the timetable), `LiveDial.swift` (the acceleration dial between beliefs), `Drivers.swift` (live and
+replay) and `ReplaySources.swift` (a recording's files as a replay's input, and the dump of
+a replay). The fitted model and the track come from `model.json` in the bundle, and the
+timetable from `gtfs.json` (the newest static GTFS feed in the shared data directory, cut
+down to each trip's name, service, route, and stations with their scheduled times), both
+written by `just ios-model`. The station layer's stop patterns are the trips running within
+an hour of when the ride started; with no `gtfs.json`, on a day the feed has no trips, or
+for the sample ride, it weighs only the all-stations fallback either way. Once the position
+is confident, the app guesses which of those trips it is (`RideTimetable.trip`): among the
+trips of stop patterns not ruled out, those not scheduled to leave a stop more than 2.5
+minutes after its doors closed, the latest; the Trip tab then shows each door time against
+the schedule, and the stops still to come. Nothing else is shared with the Python code, on purpose (see
 AGENTS.md).
 
-Cost: one second of data takes a few milliseconds to process (a replay runs at several
-hundred times real time on a Mac), done once a second on a utility-priority queue; the
-sensor callbacks only append to buffers.
+Cost: one second of data takes a few milliseconds to process, done once a second on a
+utility-priority queue; the sensor callbacks only append to buffers. Each stop costs more:
+the backward pass over the ride so far and the station layer over every stop so far, both
+growing as the ride goes on. The filter's beliefs since the first stop are kept for that,
+about 18 MB an hour.
 
-What the online version can't do like the offline pipeline, and does instead:
+The model is the pipeline's, step for step: the train's acceleration is read in any phone
+state, from the accelerometer turned into a frame that the gyro keeps still, with a
+direction and a zero that the tracker finds as it goes; the yaw rate comes from the sideways
+acceleration that goes with it; and at each stop the compass heading of travel over the
+ride so far is set against the track's (`phone-sensor-fusion/model/README.md`). The
+rumble's level is relative to standing: each recording's gain offset (phones and pockets
+differ by several dB) is learnt from the first door chime on, from seconds that a filter
+run alongside without the rumble is sure of, and the rumble then weighs each step by how
+it changed (an AR(1) residual) rather than each second by its level. The wheel's 1×
+line and the bogie's wheelbase line, too close to tell apart at low speed, are scored
+together through one 2-D table. There is no barometer in it (the app still records one).
 
-- the along-track axis of a resting phone, and gravity, are re-estimated every second from
-  the stretch so far;
-- which way to read the acceleration, and its zero, come from a station stop inside the
-  stretch when there has been one (zero = the level while the doors are open; the train
-  braked into the stop and pulls away from it), otherwise from how the acceleration goes
-  with the filter's own speed changes; until one of those is clear the accelerometer isn't
-  used;
-- a stop is the settled probability of the door-open chime crossing ½;
-- distance is the expected distance given everything so far, carried forward with the
-  filter (not the sum of filtered speeds).
+One thing the online version can't have as the offline pipeline does: the gyro's yaw rate
+while the phone rests is about the resting stretch's vertical and less its median, which
+the pipeline takes over the whole stretch and the app over the stretch so far. Without it
+(`-causal`, below) the app and the pipeline agree throughout, but for rounding.
+
+### The acceleration dial
+
+Under the sensors' lines (tap the row of icons) is a dial of what the acceleration's tracker
+believes, drawn as if the screen were a window onto the floor: a direction on it is that
+direction in the train, however the phone is turned (for a phone held upright, the top of
+the dial is away from whoever holds it).
+
+- The rim: how likely each direction is the train's front. An even glow: nothing known;
+  two opposite arcs: the axis, but not which end is the front; one arc: known.
+- The line: the train's axis, dashed until the front is known.
+- The patch at the centre: where zero acceleration may be (two standard deviations). It
+  shrinks as the tracker learns how the phone is tilted.
+- Two vectors from the centre with a dot at each head: the acceleration now, along the
+  train's axis and across it. Speeding up, the first points at the front. The rings are at
+  0.5 and 1 m/s².
+
+The belief changes once a second. Between beliefs `LiveDial` follows the phone's turning
+(the rotation rate, tied to the gyro frame at each belief) and reads each accelerometer
+sample on the latest belief's frame, smoothed over 0.3 s; the dial is drawn 30 times a
+second. So the vectors are not what the model used (that is the belief's own reading, over
+two seconds and with the curve's part handled). A replay does the same from the recording's
+samples, shown over the time each second is given. Each sample costs a few multiplications.
 
 ### The sample ride
 
@@ -143,29 +195,49 @@ stop's dwell are hard-coded (made up); the rest comes from simple models and noi
 train runs as fast as the speed limits allow, with an electric train's acceleration and
 braking; the limits are the line's 79 mph, curves (from the map's curvature, at the
 sideways acceleration a canted curve allows) and 25 mph leaving 4th & King. Positions,
-heading, curvature and elevation come from the map in `model.json`, and from those the
-door chimes, motor tone and rumble, wheel lines and vibration, yaw and pressure of a
-phone lying flat. Same seed every time, so it replays the same.
+heading and curvature come from the map in `model.json`, and from those the
+door chimes, motor tone and rumble, wheel lines and vibration, and the accelerometer, gyro
+and attitude of a phone lying flat. Same seed every time, so it replays the same.
 
 On the phone it's just a `meta.json` with `"sample": true` (and the stops, for History).
 It can be played back and deleted like any ride (it isn't put back), and never shared.
 Each launch rewrites its meta.json (keeping its date), so its stops follow the generator.
 
-### Trying it in the simulator
+### Checking it against the pipeline
 
 ```sh
-just ios-model            # in the nix shell: model.json + reference features
+just ios-model            # in the nix shell: model.json, gtfs.json + reference features
+bin/ios-replay-cli        # on the Mac, no Xcode: the inference as a command-line program
 just ios                  # generate the Xcode project
-bin/ios-sim-replay        # outside the nix shell: build, load data/recordings/raw, replay, compare
+bin/ios-sim-replay        # outside the nix shell: build, load the recordings, replay, compare
 ```
 
-`bin/ios-sim-replay` copies the recordings into the simulator's copy of the app, replays
-each flat out (launch arguments `-autoreplay <id> -replayspeed max -dump`), and runs
+Both scripts replay every recording in the shared data directory flat out and run
 `python -m app.compare` on the dumps: feature-by-feature agreement with the Python
-pipeline, then the app's online speed, leg distances and stations against the labels and
-the map. To watch instead, open the app in the simulator and press a recording's replay button in History.
+pipeline; the app's beliefs (filtered speed, the acceleration's direction, stops, the
+station layer at each stop and its stop patterns, the stations of all of them at the end) against the pipeline's
+online model; then, for labelled recordings, the app's online speed, leg distances and
+stations against the labels and the map.
 
-The model isn't on the phone-loading path yet: `model.json` is simply built into the app,
+- `bin/ios-replay-cli` builds `Inference/` (all but `Drivers.swift`) with `ios/replay-cli/main.swift`
+  for the Mac and runs that: the same feature extraction, engine and replay input as the
+  app, without the app around them. `bin/ios-replay-cli sample` runs the sample ride.
+- `bin/ios-sim-replay` builds the app, copies the recordings into the simulator's copy of
+  it and replays each there (launch arguments `-autoreplay <id> -replayspeed max -dump`).
+
+With `--causal` both replay without the gyro's yaw rate (`-causal`) and compare with the
+pipeline run the same way, also on the app's own features (which the dump includes): there
+the two should agree but for rounding, which checks the port of the model apart from the
+port of the features. `--exact` does the same without acceleration, yaw and heading at
+all. To watch instead, open the app in the simulator and press a recording's replay button
+in History.
+
+A replay puts the audio on the recording's clock as the pipeline does: by
+`audio_timing.csv.gz`, with silence where capture stopped, and with the encoder's delay
+where the recording states one.
+
+The model isn't on the phone-loading path yet: `model.json` and `gtfs.json` are simply
+built into the app (so the timetable is as fresh as the last build),
 and replay only sees recordings that are in the app's own Documents folder.
 
 ## Setup
@@ -205,10 +277,13 @@ the start time in UTC, e.g. `20261115T181502Z`.
 | `meta.json` | device, app version, start/end, audio format and input, sample counts, and `ride`: what the rider typed in about the train (`trip_number`, `car_number`, `car_position`: `unspecified` / `upper` / `lower` / `vestibule`), or null; and `inferred` (below). Uploaded last: if it's in the bucket, everything is |
 
 `meta.json`'s `inferred` is what the app's model believed when the recording was stopped
-(null if it wasn't stopped properly, or the model never ran): `stops`, one per door opening
-it heard, each with `doors_opened_uptime_s`, `doors_closed_uptime_s` (the start of each
-chime; closed may be null) and `station`, its best guess; `direction`; and
-`station_confidence`, the probability it gave the last stop's station and the direction.
+(null if it wasn't stopped properly, or the model never ran): `stops`, one per stop it
+found (above), each with `stopped_uptime_s` (when the train started standing),
+`doors_opened_uptime_s` and `doors_closed_uptime_s` (the start of each chime; null where
+none was heard) and `station`, its best guess (null where it takes the stop for one not at a
+station); `direction`; and `station_confidence`, the probability it gave the last station
+stop's station and the direction. Recordings made with earlier versions of the app have a stop per
+door opening heard, without `stopped_uptime_s`.
 It's a convenience (History's titles come from it), not ground truth: the model in the app
 changes, and the recording can always be replayed through a newer one.
 

@@ -3,9 +3,11 @@
 default:
     @just --list
 
-# download what's new in the GCS archive into data/rt and data/gtfs
-sync:
-    python -m train_fusion.sync
+# download what's new in the GCS archive into rt/ and gtfs/ of ~/data/train-fusion (shared by
+# every worktree; $TRAIN_FUSION_SHARED to move it); `just sync --last-days 3` for only the
+# service dates among the last 3 days (gtfs/ is always synced whole)
+sync *args:
+    python -m train_fusion.sync {{args}}
 
 # rebuild everything in data/derived for exactly these service dates (or --last-week), from
 # the local archive as it is (no sync: run `just sync` when you want new data)
@@ -20,9 +22,10 @@ types:
 explore: types
     cd web/explorer && rm -rf src/.observablehq/cache && npm install --no-audit --no-fund && npm run dev
 
-# run the archiver locally, into data/ (the deployed one runs on a VM: docs/deploy.md)
+# run the archiver locally, into ~/data/train-fusion, beside what `just sync` downloads (the
+# deployed one runs on a VM: docs/deploy.md)
 fetch:
-    python -m fetchers.gtfs.fetch
+    python -m fetchers.gtfs.fetch --data-dir "${TRAIN_FUSION_SHARED:-$HOME/data/train-fusion}"
 
 # terraform in infra/, e.g. `just tf plan`, `just tf apply` (deploys the fetcher)
 tf *args:
@@ -49,8 +52,9 @@ ios:
     [ -f ios/Config.xcconfig ] || printf 'API_HOST = example.invalid\nIDENTITY_API_KEY =\nGOOGLE_IOS_CLIENT_ID =\nGOOGLE_REVERSED_CLIENT_ID =\nSITE_HOST =\n' > ios/Config.xcconfig
     cd ios && xcodegen && open TrainRecorder.xcodeproj
 
-# write the fitted model where the app bundles it (ios/TrainRecorder/model.json), and the
-# reference features that bin/ios-sim-replay compares the app against
+# write the fitted model and the timetable where the app bundles them
+# (ios/TrainRecorder/model.json, gtfs.json from the newest static GTFS feed), and the
+# reference features that bin/ios-replay-cli and bin/ios-sim-replay compare the app against
 ios-model:
     cd phone-sensor-fusion && python -m app.export
 
@@ -90,32 +94,56 @@ api-deploy:
     gcloud run services update api --project train-fusion --region us-west1 --image "$image"
     curl -fsS "$(tf api_url)/health" && echo " <- $(tf api_url)"
 
-# recordings and Train Measurements people asked to have deleted, with what to run for
-# each; `just deletions --done <request id>` once all of it is (backend/admin.py)
-deletions *args:
-    python backend/admin.py deletions {{args}}
-
-# delete the Train Measurements that one deletion request lists (run by hand, like the rest)
-delete-measurements request:
-    python backend/admin.py delete-measurements {{request}}
+# backend/admin.py: what people asked to have deleted, in the bucket and Firestore
+# list pending deletion requests, then delete all of it if you type "delete"
+deletions:
+    python backend/admin.py deletions
 
 # refuse an account: disable it in Identity Platform and mark it blocked in the API
 block-account uid:
     python backend/admin.py block {{uid}}
 
-# phone recordings: download new ones from the bucket's raw/, sync labels/ both ways
-# (phone-sensor-fusion/common/sync.py); e.g. `just sync-recordings --dry-run`
+# phone recordings: download new ones from the bucket's raw/, sync labels/ both ways, in
+# ~/data/train-fusion/recordings, shared by every worktree (phone-sensor-fusion/common/sync.py);
+# e.g. `just sync-recordings --dry-run`
 sync-recordings *args:
     cd phone-sensor-fusion && python -m common.sync {{args}}
 
-# phone-sensor-fusion: features -> fit -> infer -> evaluate, leaving each recording out in turn
-# (phone-sensor-fusion/README.md); e.g. `just psf --ablate`, `just psf --final`
+# keep recordings in the bucket but stop downloading them (labels/HIDDEN; a local copy is
+# left alone): `just hide <upload id>... [--reason "..."]`; `just unhide <upload id>...` undoes it
+# (positional arguments, so that a quoted reason stays one argument)
+[positional-arguments]
+hide *args:
+    cd phone-sensor-fusion && python -m common.hide "$@"
+
+[positional-arguments]
+unhide *args:
+    cd phone-sensor-fusion && python -m common.hide --unhide "$@"
+
+# phone recordings synced locally:unlabelled, then labelled (with their end stations), newest
+# first, with size, duration and phone (phone-sensor-fusion/common/status.py)
+recordings:
+    cd phone-sensor-fusion && python -m common.status
+
+# phone-sensor-fusion: features -> fit -> infer -> evaluate, leaving each recording out in turn, kept as a run
+# (phone-sensor-fusion/README.md); e.g. `just psf --name NAME`, `just psf --ablate`, `just psf --final`
 psf *args:
     cd phone-sensor-fusion && python -m pipeline {{args}}
 
-# phone-sensor-fusion viewer at http://127.0.0.1:3040: features, filtered and smoothed inference, audio
-psf-view:
-    cd phone-sensor-fusion && python -m viewer.export && python -m viewer.serve
+# phone-sensor-fusion results viewer on port 3040: per-ride and per-leg metrics of each `just psf` run, and diffs between runs.
+# Served on this machine's tailnet address (only your own devices reach it), else on 127.0.0.1;
+# `just psf-view 127.0.0.1` (or any address) to choose
+psf-view host="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    host="{{host}}"
+    if [ -z "$host" ]; then
+        ts=$(command -v tailscale || echo /Applications/Tailscale.app/Contents/MacOS/Tailscale)
+        host=$("$ts" ip -4 2>/dev/null | head -n1 || true)
+        [ -n "$host" ] || { host=127.0.0.1; echo "no tailnet address (is Tailscale up?): serving on $host"; }
+    fi
+    cd phone-sensor-fusion && python -m model.schemas
+    cd viewer && npm install --no-audit --no-fund && npm run dev -- --host "$host"
 
 test:
     python -m pytest -q tests
