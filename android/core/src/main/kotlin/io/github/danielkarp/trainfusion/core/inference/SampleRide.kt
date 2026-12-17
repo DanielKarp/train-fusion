@@ -36,7 +36,8 @@ import kotlin.math.tanh
  *    a phone lying flat at an angle to the track, wheel-rotation lines and vibration that
  *    grow with speed;
  *  - gyro: the train's turning (speed × the track's curvature) plus noise and bias;
- *  - attitude: the track's heading; barometer: the track's elevation.
+ *  - the OS's device motion: the same turning without the bias, and an attitude that points
+ *    along the track's heading, the compass calibrated.
  * Same seed, same ride: replaying it from the start gives the same data.
  */
 class SampleRide(model: Model) : ReplaySource {
@@ -80,14 +81,14 @@ class SampleRide(model: Model) : ReplaySource {
         private const val GRID_STEP = 0.1  // s, of the precomputed motion
 
         private val OPEN_PARTIALS = doubleArrayOf(2203.0, 4398.0, 6602.0)  // Hz, inside the model's bands
-        private val CLOSE_PARTIALS = doubleArrayOf(3516.0, 5281.0, 7039.0)
+        private val CLOSE_PARTIALS = doubleArrayOf(3516.0, 5281.0, 7039.0, 1758.0)  // with its fundamental, which the model wants too
         private const val CHIME_LENGTH = 2.6  // s
 
         /**
          * The speed limit at map position x (m): the line's, a curve's (the sharpest within
          * 100 m, about a train's length), or the terminal's.
          */
-        private fun limit(x: Double, track: Model.Track, origin: Double): Double {
+        private fun limit(x: Double, track: Model.Profile, origin: Double): Double {
             val c = track.curvature
             val lo = max(((x - 100) / track.step).toInt(), 0)
             val hi = min(((x + 100) / track.step).toInt(), c.size - 1)
@@ -104,7 +105,7 @@ class SampleRide(model: Model) : ReplaySource {
          * stop (the shortest-time profile: the lower of what acceleration can reach going
          * forwards and what braking allows going backwards).
          */
-        private fun drive(a: Double, b: Double, track: Model.Track, origin: Double): List<Pair<Double, Double>> {
+        private fun drive(a: Double, b: Double, track: Model.Profile, origin: Double): List<Pair<Double, Double>> {
             val ds = 2.0
             val n = max(roundHalfAway((b - a) / ds).toInt(), 1)
             val envelope = DoubleArray(n + 1) { limit(a + it * ds, track, origin) }
@@ -146,13 +147,16 @@ class SampleRide(model: Model) : ReplaySource {
     }
 
     override val duration: Double
+    override val deviceMotion = true
+    override val startedUnix: Double? = null  // made up: no schedule applies
     /** The stops: station and when (s into the sample) the doors open and close. */
     val stops: List<Stop>
 
-    private val track = model.track
+    private val track = model.track.profiles[model.track.south]  // the southbound track: the sample runs south
+    private val declination = model.track.declination
     private val s: DoubleArray
     private val v: DoubleArray
-    private val a: DoubleArray  // position (m on the map), speed, acceleration on the grid
+    private val a: DoubleArray  // position (m on that track), speed, acceleration on the grid
     private val openChimes: List<Double>
     private val closeChimes: List<Double>
 
@@ -161,11 +165,11 @@ class SampleRide(model: Model) : ReplaySource {
     private var rumbleFilter = Biquad.bandpass(40.0, 0.9, 16000.0)
     private var tonePhase = doubleArrayOf(0.0, 0.0)
     private var wheelPhase = doubleArrayOf(0.0, 0.0, 0.0, 0.0)
-    private var baroDrift = 0.0
     private val rumbleGain: Double  // output rms of the rumble filter for unit white noise
 
     init {
-        fun at(name: String) = track.station_s[track.stations.indexOf(name).let { if (it < 0) 0 else it }]
+        val stations = model.track.stations
+        fun at(name: String) = track.station_s[stations.indexOf(name).let { if (it < 0) 0 else it }]
 
         // the motion, leg by leg, on the grid
         val gs = ArrayList<Double>()
@@ -210,7 +214,6 @@ class SampleRide(model: Model) : ReplaySource {
         rumbleFilter = Biquad.bandpass(40.0, 0.9, 16000.0)
         tonePhase = doubleArrayOf(0.0, 0.0)
         wheelPhase = doubleArrayOf(0.0, 0.0, 0.0, 0.0)
-        baroDrift = 0.0
     }
 
     // MARK: one second of every stream
@@ -317,23 +320,16 @@ class SampleRide(model: Model) : ReplaySource {
             val nx = 0.002 * rng.gaussian()
             val ny = 0.002 * rng.gaussian()
             f.addAccel(t, -force / 9.81 + Vec3(nx, ny, bump))
-            val yaw = m.v * curvature
             val gx = rng.gaussian()
             val gy = rng.gaussian()
             val gz = rng.gaussian()
-            f.addGyro(t, up * yaw + gyroBias + Vec3(gx, gy, gz) * 0.0049)
-            if (k % 10 == 0) {
-                // phone -> world (x magnetic north, y west, z up): the phone's x axis points the
-                // train's heading turned by the phone's angle, less the declination
-                val heading = onTrack(track.heading_south, m.s, track.step) + PHONE_YAW - track.declination
-                val half = -heading * PI / 180 / 2
-                f.addAttitude(t, Quat(0.0, 0.0, sin(half), cos(half)), Vec3(0.0, 0.0, -1.0))
-            }
-            if (k == 37) {
-                baroDrift += 0.02 * rng.gaussian()
-                val alt = onTrack(track.elevation, m.s, track.elev_step) + 4 + baroDrift + 0.15 * rng.gaussian()
-                f.addBaro(t, 101.325 * (1 - alt / 44330).pow(1 / 0.1903))
-            }
+            val turning = up * (m.v * curvature) + Vec3(gx, gy, gz) * 0.0049
+            f.addGyro(t, turning + gyroBias)
+            // phone -> world (x magnetic north, y west, z up): the train's forward, in the
+            // phone's axes, points along the track's heading, east of magnetic north by that
+            // less the declination
+            val heading = (onTrack(track.heading_south, m.s, track.step) - declination) * PI / 180 + phi
+            f.addDeviceMotion(t, Quat(0.0, 0.0, -sin(heading / 2), cos(heading / 2)), turning, Vec3(0.0, 0.0, -1.0), 2)
         }
     }
 

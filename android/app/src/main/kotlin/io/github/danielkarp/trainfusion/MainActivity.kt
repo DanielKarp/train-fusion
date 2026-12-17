@@ -15,6 +15,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import io.github.danielkarp.trainfusion.ui.BeliefTab
 import io.github.danielkarp.trainfusion.ui.LaunchArgs
 import io.github.danielkarp.trainfusion.ui.MainScreen
 import io.github.danielkarp.trainfusion.ui.Palette
@@ -56,7 +57,8 @@ class MainActivity : ComponentActivity() {
     /**
      * For testing from a computer, as the iOS app's launch arguments, e.g.
      *   adb shell am start -n io.github.danielkarp.trainfusion/.MainActivity \
-     *     --es autoreplay <recording id> --es replayspeed max --ez dump true
+     *     --es autoreplay <recording id> --es replayspeed max --ez dump true [--ez causal true | --ez exact true]
+     * (and for screenshots, --ez sensors true or --ez belief true: the Measure screen's tab)
      */
     private fun launchArgs(intent: Intent?): LaunchArgs {
         val e = intent?.extras ?: return LaunchArgs()
@@ -64,13 +66,15 @@ class MainActivity : ComponentActivity() {
             autoReplay = e.getString("autoreplay"),
             replaySpeed = e.getString("replayspeed"),
             dump = e.getBoolean("dump"),
+            causal = e.getBoolean("causal"),
+            exact = e.getBoolean("exact"),
             replaySkips = e.getString("replayskips"),
             tab = e.getString("tab"),
             askUpload = e.getBoolean("askupload"),
             askShare = e.getBoolean("askshare"),
             editRide = e.getBoolean("editride"),
             ride = e.getString("ride"),
-            expandSensors = e.getBoolean("expandsensors"),
+            beliefTab = if (e.getBoolean("sensors")) BeliefTab.SENSORS else if (e.getBoolean("belief")) BeliefTab.BELIEF else BeliefTab.TRIP,
             account = e.getBoolean("account"),
             record = e.getBoolean("record"),
             openRide = e.getBoolean("openride"),

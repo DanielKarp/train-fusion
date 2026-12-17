@@ -17,7 +17,7 @@ screens render as intended ([Tests](#tests)).
 
 | | |
 |---|---|
-| `core/` | Plain Kotlin (JVM), no Android: the port of the model (`inference/`: model.json, the DSP, the features, the HMM and the station layer, replay), the recording format (`recording/`: the .m4a writer, gzip CSV, NTP, rides), and the backend client (`backend/`: the API, uploads, Identity Platform's REST API). Runs and is tested on a laptop. |
+| `core/` | Plain Kotlin (JVM), no Android: the port of the model (`inference/`: model.json and gtfs.json, the DSP, the features, the HMM, the acceleration's tracker and the station layer, replay), the recording format (`recording/`: the .m4a writer, gzip CSV, NTP, rides), and the backend client (`backend/`: the API, uploads, Identity Platform's REST API). Runs and is tested on a laptop. |
 | `app/` | The Android app: capture (`recording/`), rides, uploads and the account (`store/`), replay (`replay/`), and the screens in Jetpack Compose (`ui/`). |
 | `tools/` | Checking the port and the backend client without a phone (below). |
 | `bin/android-config` | Writes `config.properties` (gitignored) from terraform, like `just ios-config`. |
@@ -27,7 +27,9 @@ How the iOS files map:
 | iOS (`ios/TrainRecorder/`) | Android |
 |---|---|
 | `Inference/Model, DSP, Features, Engine` | `core/…/inference/Model, Dsp, Features, Engine` |
-| `Inference/Drivers` (replay) | `core/…/inference/Replay` + `app/…/replay/ReplayPlayer` |
+| `Inference/Along, Heading, Rumble, Patterns, Stations, LiveDial` | `core/…/inference/Along, Heading, Rumble, Patterns, Stations, LiveDial` |
+| `Inference/Drivers` (replay), `Inference/ReplaySources` | `core/…/inference/Replay` (with `FileSource`, `ReplayDump`) + `app/…/replay/ReplayPlayer` |
+| `replay-cli` (`bin/ios-replay-cli`) | `core/…/tools/ReplayTool` (`./gradlew :core:replay`) |
 | `Inference/SampleRide` | `core/…/inference/SampleRide` (the same ride from the same seed) |
 | `Inference/Drivers` (live) | `app/…/recording/LiveInference` |
 | `Recorder, AudioCapture, MotionCapture, Clock, GzipWriter` | `app/…/recording/Recorder, AudioCapture (+ AacEncoder), MotionCapture, ClockLog`; `core/…/recording/Files, Ntp, M4aWriter` |
@@ -38,7 +40,9 @@ How the iOS files map:
 
 As on iOS, the model's port is a re-implementation and shares nothing with the Python code
 but `model.json` ([AGENTS.md](../AGENTS.md)): the build copies `../ios/TrainRecorder/model.json`
-(written by `just ios-model`) into the app, so both apps always carry the same model.
+and `gtfs.json` (the timetable the station layer's stop patterns and the trip come from), both
+written by `just ios-model`, into the app, so both apps always carry the same model and
+timetable.
 
 ## Building
 
@@ -221,8 +225,24 @@ What can't be replicated cleanly, and what the Android app does instead:
 - **Configuration.** Uploads need only the API's host; signing in also needs the Android
   API key (on iOS one setting covers both). So recordings can be shared before sign-in is
   set up.
+- **The live model needs a rotation-vector sensor.** It reads the fused device motion
+  (attitude, bias-free rotation rate, gravity, the magnetometer's accuracy) as on iOS, where
+  every phone has it. A phone with neither Android's rotation vector nor its game rotation
+  vector records no `device_motion` rows; the model is then told so and runs as it does on
+  a recording without device motion (the gyro's bias taken from the seconds the phone lies
+  still, and no compass heading), rather than waiting for samples that never come.
+- **The magnetometer's accuracy is Android's, not iOS's.** The compass heading is only used
+  while `mag_accuracy` is high enough. On Android that number is the field sensor's
+  unreliable/low/medium/high status, which isn't the same measure as iOS's calibration
+  accuracy, so the heading may be trusted more or less often than on an iPhone.
+- **No audio skew in replay.** iOS's replay corrects for `AVAudioFile` dropping the AAC
+  priming (2112 frames) regardless of the edit list. Android's decoders (and ffmpeg, in
+  the replay tool) honour the edit list as the pipeline does, so a recording's audio
+  starts at frame 0 on either app's recordings and there is nothing to correct.
 - **Smaller things:** the testing launch arguments are intent extras
-  (`adb shell am start … --es autoreplay <id> --es replayspeed max --ez dump true`); a
+  (`adb shell am start … --es autoreplay <id> --es replayspeed max --ez dump true`, with
+  `--ez causal true` or `--ez exact true` as iOS's `-causal` / `-exact`, and `--ez sensors
+  true` or `--ez belief true` for the Measure screen's tab, as `-sensors` / `-belief`); a
   privacy manifest has no Android equivalent (Play's Data safety form is filled in on the
   console); `app_version` is `0.1-android (<version code>)`, so shared data says which app,
   and which build, made it; crashes are written to a file for testers
@@ -286,7 +306,7 @@ written so the Python pipeline reads them unchanged:
     AAC encoder: the files are there, `meta.json` is complete, the ride and the upload
     question follow (`RecorderTest`; on version code 1's code it fails where that build
     crashed, `meta.json` asking the encoder for its name);
-  - the Measure cards and idle screen, the consent questions, History (with rides only
+  - the Measure screen's three tabs and idle screen, the consent questions, History (with rides only
     shared, and a ride's screen) and Settings (and Delete Shared Data) rendered from made-up
     beliefs and rides into `app/build/screenshots/`, to look at.
 
@@ -296,13 +316,19 @@ written so the Python pipeline reads them unchanged:
 
 ### Checking the model's port
 
-- `tools/check-port-synthetic`: a made-up recording through the Kotlin features and
-  phone-sensor-fusion's, compared with `app.compare`'s tolerances. Needs no recordings.
-- On real recordings, on a laptop: `./gradlew :core:replay --args="<recording dir>
-  <out>/<id>.jsonl"` writes the same dump as the app's replay, then
-  `python -m app.compare <out>/*.jsonl` (in `phone-sensor-fusion/`, after
-  `python -m app.export`) compares features, speeds, legs and stations as for the iOS app.
-- On a phone: `tools/replay-on-device` (the Android `bin/ios-sim-replay`).
+- `tools/check-port-synthetic`: a made-up ride (several stops, a hold at a signal, a gap in
+  the audio, the phone lying still, at a time the timetable has trains) through the Kotlin
+  model as it is, with `-causal` and with `-exact`, against phone-sensor-fusion run the same
+  way, with `app.compare`'s tolerances: features, the filter, the acceleration's tracker,
+  stops, the station layer and its stop patterns. Needs no recordings.
+- On real recordings, on a laptop (the Android `bin/ios-replay-cli`):
+  `./gradlew :core:replay --args="[-causal | -exact] <recording dir | sample> <out>"` writes
+  the same dump as the app's replay (`<out>/<id>.jsonl`, `.tone.f32`, `.accel.f32`), then
+  `python -m app.compare [--causal | --exact] <out>/*.jsonl` (in `phone-sensor-fusion/`,
+  after `python -m app.export`) compares features, speeds, legs and stations as for the
+  iOS app.
+- On a phone: `tools/replay-on-device [--causal | --exact] [<recording id> ...]` (the
+  Android `bin/ios-sim-replay`).
 
 ## When it crashes
 
@@ -333,7 +359,8 @@ What only a phone can tell (`crashes/` should stay empty throughout):
 3. The audio: `audio.session_mode`; `encoder_delay_frames` measured (not null);
    `audio.timestamps.arrival` 0; and against the IMU, e.g. tapping the phone shows in both
    at the same time.
-4. The model while riding (status card, stops, stations), and replay of that recording.
+4. The model while riding (status card, the Trip tab's stops and trip, the Sensors tab's
+   dial following the phone as it turns), and replay of that recording.
 5. Uploads: with a recording, in the background, with the network off and on again.
 6. Sign-in, once the backend is set up for Android (Google, email link), linking, deleting
    the account.

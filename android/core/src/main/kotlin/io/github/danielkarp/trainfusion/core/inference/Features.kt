@@ -1,9 +1,10 @@
 package io.github.danielkarp.trainfusion.core.inference
 
-import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.cos
 import kotlin.math.log10
-import kotlin.math.pow
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * One second of measurements: what phone-sensor-fusion/features/frames.py computes,
@@ -18,12 +19,18 @@ class Frame(val second: Int) {
     var gyroRms = 0f  // log10 rad/s
     var accMean = Vec3()  // g
     var gyroMean = Vec3()  // rad/s
-    var baroAlt: Double? = null  // pressure altitude, m
-    var attitude: Quat? = null  // phone axes -> world (x magnetic north, y west, z up)
+    // the gyro frame: axes that don't turn with the phone (the accelerometer's readings
+    // turned back by the rotation measured since the start), without looking ahead
+    var accLive = Vec3()  // mean specific force in it, g
+    var liveQ = Quat.IDENTITY  // the phone's attitude in it at the second's middle
+    var liveOK = true  // whether that frame can be used yet
+    var attitude: Quat? = null  // the OS's: phone axes -> world (x magnetic north, y west, z up), at the second's middle
+    var magAccuracy: Int? = null  // the magnetometer's calibration then: -1 uncalibrated, 0 low, 1 medium, 2 high
 }
 
 /**
  * Turns the sensor streams into [Frame]s. Feed it samples in time order per stream.
+ * Numbers the pipeline keeps as float32 are rounded to that here too.
  * A second comes out in two parts: almost everything as soon as the second is over
  * ([makePromptFrame]), and the accelerometer line spectrum about 3 s later
  * ([makeAccelSpec]), because its 5 s window is centred on the second.
@@ -31,10 +38,20 @@ class Frame(val second: Int) {
  *
  * Accelerometer samples are in g with iOS's sign (a phone lying face up reads z = -1),
  * gyroscope in rad/s, all on phone axes; times are seconds since the recording started.
+ *
+ * `deviceMotion`: whether the OS's fused device motion is fed ([addDeviceMotion]): the gyro
+ * frame is then integrated from the gyro less the bias that the fused rotation rate shows
+ * (`liveBias`), and seconds wait for it. Without, the bias is taken from the still seconds
+ * so far.
  */
-class FeatureExtractor(model: Model) {
+class FeatureExtractor(model: Model, val deviceMotion: Boolean = true) {
     private val d = model.dsp
     private val fs = d.fs
+    private val gyroStill = model.motion.getValue("GYRO_STILL")
+    private val gyroStillMin = model.motion.getValue("GYRO_STILL_MIN").toInt()
+    private val liveQuietRms = model.motion.getValue("LIVE_QUIET_RMS")
+    private val liveBiasJump = model.motion.getValue("LIVE_BIAS_JUMP")
+    private val liveBiasSlew = model.motion.getValue("LIVE_BIAS_SLEW")
 
     // audio, 16 kHz, sample k at recording time k / fs
     private val decimator = Decimator(d.decimate_taps)
@@ -81,6 +98,15 @@ class FeatureExtractor(model: Model) {
 
     private val accel = Resampler()
     private val gyro = Resampler()
+    private val rot = Resampler()  // the OS's bias-corrected rotation rate
+    // The gyro's bias as the OS has it (the gyro less the OS's rate), followed over quiet
+    // seconds: the frame integrates the gyro less this (features/frames.py, live_gyro_rate),
+    // and the OS's rate until there is one.
+    private var liveBias: Vec3? = null
+    private var lastQuiet = false  // whether the second before was quiet by the OS's rate
+    private var frameQ = Quat.IDENTITY  // the phone's attitude in the gyro frame, at the next sample to integrate
+    private val stillMedians = List(3) { ArrayList<Double>() }  // per axis, sorted: the gyro's median in each still second so far
+    private var stillBias = doubleArrayOf(0.0, 0.0, 0.0)
     private val mag = FloatBuf(4096)  // |accel|, aligned with accel.out
     private var firstMag: Float? = null
     private val vib = d.vib_sos.map { SOSFilter(it) }
@@ -90,10 +116,16 @@ class FeatureExtractor(model: Model) {
     private val accMed = FloatArray(d.accel.bins)
     private val accSeg = FloatArray(d.accel.nwin)
 
-    private class Timed<T>(val t: Double, val v: T)
+    /**
+     * Called with each accelerometer and rotation-rate sample as it is fed (for a replay's
+     * [LiveDial]; a recording in progress gives it its samples as they are measured).
+     */
+    var onAccel: ((Double, Vec3) -> Unit)? = null
+    var onRotationRate: ((Double, Vec3) -> Unit)? = null
 
-    private val baro = ArrayDeque<Timed<Double>>()
-    private val attitude = ArrayDeque<Timed<Quat>>()
+    private class Attitude(val t: Double, val q: Quat, val accuracy: Int)
+
+    private val attitude = ArrayDeque<Attitude>()
     private var attitudeFlip: Boolean? = null  // whether the quaternion has to be inverted to be phone -> world
     private var flipKeep = 0.0
     private var flipFlip = 0.0
@@ -157,6 +189,7 @@ class FeatureExtractor(model: Model) {
     }
 
     fun addAccel(t: Double, v: Vec3) {
+        onAccel?.invoke(t, v)
         val before = accel.out.size
         accel.add(t, v)
         for (i in before until accel.out.size) {
@@ -174,20 +207,23 @@ class FeatureExtractor(model: Model) {
 
     fun addGyro(t: Double, v: Vec3) = gyro.add(t, v)
 
-    fun addBaro(t: Double, kPa: Double) {
-        baro.addLast(Timed(t, 44330.0 * (1 - (kPa / 101.325).pow(0.1903))))
-    }
-
-    /** The fused attitude quaternion and gravity (phone axes, in g, iOS's sign) from one device-motion sample. */
-    fun addAttitude(t: Double, q: Quat, gravity: Vec3) {
+    /**
+     * One sample of the OS's device motion: its attitude quaternion (x, y, z, w), its
+     * rotation rate with the gyro's bias out (rad/s), gravity (phone axes, in g, iOS's sign)
+     * and the magnetometer's calibration accuracy.
+     */
+    fun addDeviceMotion(t: Double, attitude: Quat, rotationRate: Vec3, gravity: Vec3, magAccuracy: Int) {
+        val q = attitude / attitude.length
         if (attitudeFlip == null) {
             // whichever sense of the quaternion sends gravity straight down is phone -> world
-            flipKeep += q.act(gravity).z
-            flipFlip += q.inverse.act(gravity).z
+            flipKeep += q.rotate(gravity).z
+            flipFlip += q.conjugate.rotate(gravity).z
             flipN += 1
             if (flipN >= 100) attitudeFlip = flipKeep > flipFlip
         }
-        attitude.addLast(Timed(t, q))
+        this.attitude.addLast(Attitude(t, q, magAccuracy))
+        onRotationRate?.invoke(t, rotationRate)
+        rot.add(t, rotationRate)
     }
 
     // MARK: producing
@@ -197,7 +233,8 @@ class FeatureExtractor(model: Model) {
         get() {
             val n = nextPrompt
             return a16Base + a16.size >= (n + 1) * fs + d.chime.nwin &&
-                accel.count >= 100 * (n + 1) && gyro.count >= 100 * (n + 1)
+                accel.count >= 100 * (n + 1) && gyro.count >= 100 * (n + 1) &&
+                (!deviceMotion || rot.count >= 100 * (n + 1))
         }
 
     /** Everything but the accelerometer line spectrum (`accelSpec` is left empty). */
@@ -209,36 +246,93 @@ class FeatureExtractor(model: Model) {
         f.rumbleDb = (10 * log10(rumbleSum[n] / fs + 1e-16)).toFloat()
         for (b in 0..1) f.vibDb[b] = (10 * log10(vibSum[b][n] / 100 + 1e-16)).toFloat()
 
+        // the gyro frame (features/frames.py, gyro_frame): each accelerometer sample turned
+        // back by the rotation integrated up to it
+        f.liveOK = deviceMotion || stillMedians[0].size >= gyroStillMin
         var sumSq = 0.0
         var accSum = Vec3()
         var gyroSum = Vec3()
+        var liveSum = Vec3()
+        var rotSum = Vec3()
+        var rotSq = 0.0
         for (k in (100 * n) until (100 * n + 100)) {
-            accSum += accel[k]
+            val a = accel[k]
             val g = gyro[k]
+            accSum += a
             gyroSum += g
             sumSq += g.lengthSquared
-        }
-        f.accMean = accSum / 100.0
-        f.gyroMean = gyroSum / 100.0
-        f.gyroRms = (0.5 * log10(sumSq / 100 + 1e-12)).toFloat()
-
-        // barometer and attitude at the second's middle (the barometer's next sample may
-        // not be in yet: then its latest value stands)
-        val centre = n + 0.5
-        if (baro.isNotEmpty()) {
-            while (baro.size >= 2 && baro[1].t <= centre) baro.removeFirst()
-            if (baro.size >= 2 && baro[0].t <= centre) {
-                val a = baro[0]
-                val b = baro[1]
-                f.baroAlt = a.v + (b.v - a.v) * (centre - a.t) / (b.t - a.t)
+            if (k == 100 * n + 50) f.liveQ = single(frameQ)
+            liveSum += frameQ.rotate(a)
+            val rate: Vec3
+            if (deviceMotion) {
+                val r = rot[k]
+                rotSum += r
+                rotSq += r.lengthSquared
+                rate = liveBias?.let { g - it } ?: r
             } else {
-                f.baroAlt = baro[0].v
+                rate = Vec3(g.x - stillBias[0], g.y - stillBias[1], g.z - stillBias[2])
+            }
+            val ang = rate / 100.0
+            val th = ang.length
+            val half = if (th > 1e-12) sin(th / 2) / th else 0.5
+            val q = frameQ * Quat(half * ang.x, half * ang.y, half * ang.z, cos(th / 2))
+            frameQ = q / q.length
+        }
+        f.accMean = single(accSum / 100.0)
+        f.gyroMean = single(gyroSum / 100.0)
+        f.accLive = single(liveSum / 100.0)
+        // the AC part only: less each axis's mean over the second, so neither the gyro's bias
+        // nor a curve's steady yaw counts (features/frames.py, gyro_ac_rms)
+        var gm = Vec3()
+        for (k in (100 * n) until (100 * n + 100)) gm += gyro[k]
+        gm /= 100.0
+        var acSq = 0.0
+        for (k in (100 * n) until (100 * n + 100)) acSq += (gyro[k] - gm).lengthSquared
+        f.gyroRms = (0.5 * log10(acSq / 100 + 1e-12)).toFloat()
+        if (deviceMotion) {
+            // from the next second on: after two quiet seconds running the bias moves towards
+            // what this second shows, a little at most, and not at all if that is a jump
+            val quiet = sqrt(rotSq / 100) < liveQuietRms
+            if (quiet && lastQuiet) {
+                val shown = (gyroSum - rotSum) / 100.0
+                val bias = liveBias
+                if (bias != null) {
+                    val diff = shown - bias
+                    if (diff.length <= liveBiasJump) {
+                        val sl = liveBiasSlew
+                        liveBias = bias + Vec3(diff.x.coerceIn(-sl, sl), diff.y.coerceIn(-sl, sl), diff.z.coerceIn(-sl, sl))
+                    }
+                } else {
+                    liveBias = shown
+                }
+            }
+            lastQuiet = quiet
+        }
+        if (!deviceMotion && sqrt(sumSq / 100) < gyroStill) {
+            // a still second shows the gyro's bias: from the next second on it is the median
+            // over the still seconds so far (features/frames.py, still_bias)
+            val x = DoubleArray(100)
+            for (axis in 0..2) {
+                for (i in 0 until 100) x[i] = gyro[100 * n + i][axis]
+                x.sort()
+                val m = (x[49] + x[50]) / 2
+                val list = stillMedians[axis]
+                val at = list.indexOfFirst { it > m }.let { if (it < 0) list.size else it }
+                list.add(at, m)
+                val c = list.size
+                stillBias[axis] = if (c % 2 == 1) list[c / 2] else (list[c / 2 - 1] + list[c / 2]) / 2
             }
         }
+
+        // the OS's attitude at the second's middle: the first sample from then on
+        val centre = n + 0.5
+        if (attitudeFlip == null && flipN > 0) attitudeFlip = flipKeep > flipFlip
         attitudeFlip?.let { flip ->
             while (attitude.size >= 2 && attitude[0].t < centre) attitude.removeFirst()
-            val a = attitude.firstOrNull()
-            if (a != null && abs(a.t - centre) < 0.5) f.attitude = if (flip) a.v.inverse else a.v
+            attitude.firstOrNull()?.let { a ->
+                f.attitude = single(if (flip) a.q.conjugate else a.q)
+                f.magAccuracy = a.accuracy
+            }
         }
 
         nextPrompt += 1
@@ -249,6 +343,7 @@ class FeatureExtractor(model: Model) {
             a16Base += keepAudio
         }
         if (100 * nextPrompt - gyro.base > 500) gyro.trim(100 * nextPrompt)
+        if (100 * nextPrompt - rot.base > 500) rot.trim(100 * nextPrompt)
         return f
     }
 
@@ -293,7 +388,12 @@ class FeatureExtractor(model: Model) {
                 for ((which, partials) in listOf(c.open, c.close).withIndex()) {
                     var present = 0
                     for (p in partials) if (prominence(p) > c.db) present += 1
-                    if (present >= c.min_partials) on[which] += 1
+                    if (present < c.min_partials) continue
+                    // not the door-open chime: a tone an octave below, whose even harmonics land on its partials
+                    if (which == 0 && c.open_veto.isNotEmpty() && c.open_veto.all { prominence(it) > c.db }) continue
+                    // not the door-close chime: a horn, which has its partials but not its fundamental
+                    if (which == 1 && prominence(c.close_fundamental) <= c.fundamental_db) continue
+                    on[which] += 1
                 }
             }
         }

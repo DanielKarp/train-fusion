@@ -197,9 +197,12 @@ class FloatBuf(capacity: Int = 1024) {
     }
 }
 
-/** 48 kHz -> 16 kHz: low-pass FIR, keep every third sample; fed in pieces. */
+/**
+ * 48 kHz -> 16 kHz: low-pass FIR, keep every third sample; fed in pieces. The filter is
+ * centred: output sample n is the input around sample 3n (silence before the start).
+ */
 class Decimator(private val taps: FloatArray) {
-    private val pending = FloatBuf(65536)
+    private val pending = FloatBuf(65536).apply { appendZeros((taps.size - 1) / 2) }
 
     fun process(x: FloatArray, offset: Int, count: Int, out: FloatBuf) {
         pending.append(x, offset, count)

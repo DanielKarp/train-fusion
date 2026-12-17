@@ -29,7 +29,7 @@ tasks.test {
 
 // Replay a recording through the model on a laptop, writing the same dump as the app's
 // replay (`-dump`), for `python -m app.compare` (README.md, "Checking the model's port"):
-//   ./gradlew :core:replay --args="<recording dir> <out.jsonl>"
+//   ./gradlew :core:replay --args="[-causal | -exact] <recording dir | sample> <output folder>"
 tasks.register<JavaExec>("replay") {
     group = "application"
     description = "Replay a recording through the Kotlin model and write a dump for app.compare"

@@ -121,7 +121,11 @@ object RecordingID {
 
     fun make(date: Date): String = format().format(date)
 
-    fun date(id: String): Date? = if (!pattern.matches(id)) null else try { format().parse(id) } catch (_: Exception) { null }
+    /** The date an id starts with (ids from elsewhere, such as the recordings bucket, can carry a suffix after it: "<date>-<suffix>"). */
+    fun date(id: String): Date? {
+        val d = id.take(16)
+        return if (!pattern.matches(d)) null else try { format().parse(d) } catch (_: Exception) { null }
+    }
 }
 
 /** Decimal byte counts as iOS's ByteCountFormatter (.file) writes them: 980 KB, 45.2 MB, 200 MB, 1.23 GB. */

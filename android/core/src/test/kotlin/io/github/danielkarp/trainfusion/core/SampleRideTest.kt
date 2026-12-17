@@ -11,7 +11,6 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
 
@@ -24,7 +23,7 @@ class SampleRideTest {
 
     /** Every second through the engine (the first `seconds`), as replay does it. */
     private fun play(sample: SampleRide, seconds: Int = sample.duration.toInt()): List<Belief> {
-        val engine = InferenceEngine(model)
+        val engine = InferenceEngine(model, deviceMotion = sample.deviceMotion)
         val out = ArrayList<Belief>()
         for (second in 0 until seconds) {
             sample.feed(second, engine.features)
@@ -43,10 +42,11 @@ class SampleRideTest {
 
         val beliefs = play(sample)
         val last = beliefs.last()
-        assertEquals("a door opening heard at every stop", sample.stops.size, last.stops)
-        // each heard within a few seconds of its door chime
+        assertEquals("every stop found", sample.stops.size, last.stops)
+        // its door chimes heard within a few seconds of when they sounded
         for ((stop, heard) in sample.stops.zip(last.stopLog)) {
-            assertTrue("${stop.station}: chime ${stop.opened}, heard ${heard.opened}", heard.opened - stop.opened in -2.0..6.0)
+            val opened = heard.opened
+            assertTrue("${stop.station}: chime ${stop.opened}, heard $opened", opened != null && opened - stop.opened in -2.0..6.0)
         }
         // and, at the end, every station named, going south
         assertEquals(sample.stops.map { it.station }, last.stopLog.map { it.station })
@@ -77,8 +77,10 @@ class SampleRideTest {
         var seconds = 0
         runBlocking {
             try {
-                Replay.run(Replay.source(dir, model) { error("no audio file to open") }, model, ReplayControl().apply { speed = null },
-                    ByteArrayOutputStream()) { u -> seconds = u.second; if (u.atEnd) throw Done() }
+                Replay.run(Replay.source(dir, model) { error("no audio file to open") }, model, ReplayControl().apply { speed = null }) { u ->
+                    seconds = u.second
+                    if (u.atEnd) throw Done()
+                }
             } catch (_: Done) {
             }
         }

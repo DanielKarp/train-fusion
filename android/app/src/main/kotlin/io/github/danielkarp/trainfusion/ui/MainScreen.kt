@@ -43,9 +43,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Pause
@@ -94,6 +92,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import io.github.danielkarp.trainfusion.TrainFusionApp
+import io.github.danielkarp.trainfusion.core.inference.InferenceEngine
 import io.github.danielkarp.trainfusion.core.recording.RideInfo
 import io.github.danielkarp.trainfusion.store.Recording
 import kotlinx.coroutines.delay
@@ -106,13 +105,15 @@ data class LaunchArgs(
     val autoReplay: String? = null,
     val replaySpeed: String? = null,
     val dump: Boolean = false,
+    val causal: Boolean = false,  // replay without the gyro's yaw rate (InferenceEngine.Options.causal)
+    val exact: Boolean = false,  // replay without acceleration, yaw and heading (InferenceEngine.Options.exact)
     val replaySkips: String? = null,
     val tab: String? = null,  // "history" or "settings", for screenshots
     val askUpload: Boolean = false,
     val askShare: Boolean = false,
     val editRide: Boolean = false,
     val ride: String? = null,  // trip,car,position
-    val expandSensors: Boolean = false,
+    val beliefTab: BeliefTab = BeliefTab.TRIP,  // the Measure screen's tab, for screenshots
     val account: Boolean = false,
     val record: Boolean = false,  // starts recording
     val openRide: Boolean = false,  // History: the newest ride's screen
@@ -203,13 +204,19 @@ fun MainScreen(app: TrainFusionApp, args: LaunchArgs, tabRequest: Tab?, onTabHan
 
 /**
  * For testing from a computer: --es autoreplay <recording id> [--es replayspeed <x>|max]
- * [--ez dump true] [--es replayskips n,n,p] (skips: next / previous stop, one every two
- * seconds, to exercise the controls).
+ * [--ez dump true] [--ez causal true | --ez exact true] [--es replayskips n,n,p]
+ * (causal: without the gyro's yaw rate; exact: without acceleration, yaw and heading;
+ * skips: next / previous stop, one every two seconds, to exercise the controls).
  */
 private suspend fun autoReplay(app: TrainFusionApp, args: LaunchArgs) {
     val recording = args.autoReplay?.let { app.store.recordings[it] } ?: return
     args.replaySpeed?.let { app.replay.speed = it.toDoubleOrNull() ?: 0.0 }
-    app.replay.play(recording, dump = args.dump)
+    val options = when {
+        args.exact -> InferenceEngine.Options.exact
+        args.causal -> InferenceEngine.Options.causal
+        else -> InferenceEngine.Options()
+    }
+    app.replay.play(recording, dump = args.dump, options = options)
     for (skip in args.replaySkips?.split(",").orEmpty()) {
         delay(2000)
         if (skip == "n") app.replay.nextStop() else app.replay.previousStop()
@@ -283,16 +290,18 @@ private fun TrackScreen(app: TrainFusionApp, args: LaunchArgs, sample: Recording
         if (idle) {
             Idle(recorder)
         } else {
+            // (not scrolled as a whole: what scrolls is inside BeliefView, so the rest stays put)
             Column(
-                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp).padding(bottom = 40.dp),
+                Modifier.fillMaxSize().padding(start = 16.dp, end = 16.dp, top = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp), horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 if (replay.recording != null) {
                     BeliefView(replay.store.belief, replay.recording?.started?.time, replay.store.message,
-                        "Loading the recording…", units, args.expandSensors)
+                        "Loading the recording…", units, replay.store.dial, args.beliefTab, Modifier.weight(1f))
                 } else {
                     TrainRow(recorder.ride, onClick = { editingRide = true })
-                    BeliefView(recorder.inference.belief, recorder.startedAt, recorder.inference.message, "Listening…", units, args.expandSensors)
+                    BeliefView(recorder.inference.belief, recorder.startedAt, recorder.inference.message, "Listening…", units,
+                        recorder.inference.dial, args.beliefTab, Modifier.weight(1f))
                     recorder.live.audio.error?.let { Text(it, fontSize = 13.sp, color = Palette.red) }
                 }
                 recorder.error?.let { Text(it, fontSize = 13.sp, color = Palette.red, textAlign = TextAlign.Center) }

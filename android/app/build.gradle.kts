@@ -29,7 +29,7 @@ android {
         applicationId = "io.github.danielkarp.trainfusion"
         minSdk = 29
         targetSdk = 36
-        versionCode = 4
+        versionCode = 5
         // "-android": meta.json and Train Measurements say which app made them
         versionName = "0.1-android"
         buildConfigField("String", "API_HOST", "\"${config("API_HOST")}\"")
@@ -89,21 +89,27 @@ kotlin {
     compilerOptions { jvmTarget.set(JvmTarget.JVM_17) }
 }
 
-/** The fitted model: ../ios/TrainRecorder/model.json, written by `just ios-model`, shared by both apps. */
+/**
+ * The fitted model and the timetable: ../ios/TrainRecorder/model.json and gtfs.json, written
+ * by `just ios-model`, shared by both apps.
+ */
 abstract class CopyModel : DefaultTask() {
-    @get:InputFile abstract val source: RegularFileProperty
+    @get:InputFiles abstract val sources: ConfigurableFileCollection
     @get:OutputDirectory abstract val outputDir: DirectoryProperty
 
     @TaskAction
     fun copy() {
         val out = outputDir.get().asFile
         out.mkdirs()
-        source.get().asFile.copyTo(File(out, "model.json"), overwrite = true)
+        for (f in sources.files) f.copyTo(File(out, f.name), overwrite = true)
     }
 }
 
 val copyModel = tasks.register<CopyModel>("copyModel") {
-    source.set(rootProject.layout.projectDirectory.file("../ios/TrainRecorder/model.json"))
+    sources.from(
+        rootProject.layout.projectDirectory.file("../ios/TrainRecorder/model.json"),
+        rootProject.layout.projectDirectory.file("../ios/TrainRecorder/gtfs.json"),
+    )
 }
 
 androidComponents {

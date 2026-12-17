@@ -169,7 +169,9 @@ class RideStore(private val app: TrainFusionApp) {
             // (the sample's ride is always read afresh: its meta.json follows the generator)
             var ride = list.firstOrNull { it.id == id }?.takeIf { !it.isSample } ?: Ride.read(dir, id)
             val duration = if (ride.stoppedProperly) ride.ended?.let { e -> ride.started?.let { e - it } } else null
-            val recording = Recording(id, dir, RecordingID.date(id), duration, bytes)
+            // when it started: by its meta.json (NTP-corrected where it can be), else by its id
+            val started = ride.started?.let { Date((it * 1000).toLong()) } ?: RecordingID.date(id)
+            val recording = Recording(id, dir, started, duration, bytes)
             found[id] = recording
             if (File(dir, Uploads.UPLOADED_MARKER).exists()) {
                 ride = ride.copy(upload = Ride.Upload.UPLOADED)

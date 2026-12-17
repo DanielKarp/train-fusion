@@ -76,8 +76,9 @@ data class Ride(
     /** Where the model heard the ride start and end, with the short station names. */
     val title: String
         get() {
-            val origin = stops.firstOrNull()?.station?.let(::stationShortName) ?: return if (isSample) "Sample ride" else "Unknown ride"
-            val destination = if (stops.size > 1) stops.last().station?.let(::stationShortName) else null
+            val named = stops.mapNotNull { it.station }  // (a stop not at a station has none)
+            val origin = named.firstOrNull()?.let(::stationShortName) ?: return if (isSample) "Sample ride" else "Unknown ride"
+            val destination = if (named.size > 1) stationShortName(named.last()) else null
             val sure = (stationConfidence ?: 0.0) > 0.9
             return (if (isSample) "Sample: " else "") + origin + (destination?.let { " → $it" } ?: "") + if (sure) "" else " (unsure)"
         }

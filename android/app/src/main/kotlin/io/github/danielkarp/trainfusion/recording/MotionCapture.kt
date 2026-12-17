@@ -110,6 +110,12 @@ class MotionCapture(context: Context, private val dir: File) {
     private val used = HashMap<String, Sensor>()
     private val listeners = ArrayList<SensorEventListener>()
 
+    private val rotation = manager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+    private val attitudeSensor = rotation ?: manager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+
+    /** Whether there will be device motion (device_motion.csv.gz rows): a phone without a rotation-vector sensor has none. */
+    val deviceMotion: Boolean get() = attitudeSensor != null
+
     /** Also gets the samples the model uses, as they arrive. Set before `start`. */
     @Volatile var inference: LiveInference? = null
 
@@ -154,13 +160,10 @@ class MotionCapture(context: Context, private val dir: File) {
             val altitude = SensorManager.getAltitude(SensorManager.PRESSURE_STANDARD_ATMOSPHERE, hPa).toDouble()
             val first = firstAltitude ?: altitude.also { firstAltitude = it }
             baro.add(t, hPa / 10.0, altitude - first)
-            inference?.baro(t, hPa / 10.0)
         }
 
         // device motion: the attitude, and beside it the latest of the other fused sensors
         // (all delivered on this stream's thread, so no locking)
-        val rotation = manager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-        val attitudeSensor = rotation ?: manager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
         referenceFrame = if (rotation != null) "xMagneticNorthZVertical" else if (attitudeSensor != null) "xArbitraryZVertical" else "none"
         var rot = Vec3()
         var gravity = Vec3(0.0, 0.0, -1.0)
@@ -198,7 +201,7 @@ class MotionCapture(context: Context, private val dir: File) {
             val heading = (Math.toDegrees(orientation[0].toDouble()) + 360) % 360
             fused.add(t, q.x, q.y, q.z, q.w, rot.x, rot.y, rot.z, gravity.x, gravity.y, gravity.z, user.x, user.y, user.z,
                 field.x, field.y, field.z, fieldAccuracy.toDouble(), heading)
-            inference?.attitude(t, q, gravity)
+            inference?.deviceMotion(t, q, rot, gravity, fieldAccuracy)
         }
     }
 

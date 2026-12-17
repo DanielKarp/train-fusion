@@ -10,8 +10,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import io.github.danielkarp.trainfusion.TrainFusionApp
 import io.github.danielkarp.trainfusion.core.inference.AudioReader
+import io.github.danielkarp.trainfusion.core.inference.InferenceEngine
 import io.github.danielkarp.trainfusion.core.inference.Replay
 import io.github.danielkarp.trainfusion.core.inference.ReplayControl
+import io.github.danielkarp.trainfusion.core.inference.ReplayDump
 import io.github.danielkarp.trainfusion.core.recording.Mp4
 import io.github.danielkarp.trainfusion.platform.Storage
 import io.github.danielkarp.trainfusion.recording.InferenceStore
@@ -51,23 +53,31 @@ class ReplayPlayer(private val app: TrainFusionApp) {
 
     val playing: Boolean get() = recording != null && !paused && !atEnd
 
-    /** Load `recording` and play it from the beginning. `dump`: also write every second's features and belief to replay_dump/<id>.jsonl. */
-    fun play(recording: Recording, dump: Boolean = false) {
+    /**
+     * Load `recording` and play it from the beginning. `dump`: also write every second's
+     * features and belief to replay_dump/<id>.jsonl (with <id>.tone.f32 and <id>.accel.f32).
+     * `options`: [InferenceEngine.Options.causal] or [InferenceEngine.Options.exact] to leave
+     * out what the pipeline has differently, to compare (app/compare.py).
+     */
+    fun play(recording: Recording, dump: Boolean = false, options: InferenceEngine.Options = InferenceEngine.Options()) {
         exit()
         store.reset()
         this.recording = recording
         control.paused = false
         control.speed = if (speed > 0) speed else null
         control.takeCommand()
+        val dial = store.dial
         job = app.scope.launch(Dispatchers.Default) {
-            val out = if (dump) File(Storage.replayDumps(app), "${recording.id}.jsonl").outputStream().buffered() else null
+            var out: ReplayDump? = null
             try {
                 val model = SharedModel.get(app).getOrThrow()
+                out = if (dump) ReplayDump(Storage.replayDumps(app), recording.id) else null
                 // the recording's files, or the generated sample ride
-                Replay.run(Replay.source(recording.dir, model) { MediaAudioReader(it) }, model, control, out) { update ->
+                val source = Replay.source(recording.dir, model) { MediaAudioReader(it) }
+                Replay.run(source, model, control, options, SharedModel.schedule(app), out, dial) { update ->
                     withContext(Dispatchers.Main) {
                         if (this@ReplayPlayer.recording?.id != recording.id) return@withContext
-                        if (update.restarted) store.reset()
+                        if (update.restarted) store.reset(dial = false)
                         store.publish(update.beliefs)
                         position = update.second
                         atEnd = update.atEnd
@@ -95,10 +105,10 @@ class ReplayPlayer(private val app: TrainFusionApp) {
         }
     }
 
-    /** Skip to the next door opening the model hears (or the end of the recording). */
+    /** Skip to the next stop the model finds (or the end of the recording). */
     fun nextStop() = control.send(ReplayControl.Command.NEXT_STOP)
 
-    /** Back to the latest door opening before now (or the beginning). */
+    /** Back to the latest stop before now (or the beginning). */
     fun previousStop() = control.send(ReplayControl.Command.PREVIOUS_STOP)
 
     /** Leave replay altogether. */

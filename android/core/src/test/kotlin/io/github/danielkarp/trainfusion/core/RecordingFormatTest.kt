@@ -64,7 +64,9 @@ class RecordingFormatTest {
         // (made up)
         assertEquals("20000102T030405Z", RecordingID.make(Date(946782245_000L)))
         assertEquals(946782245_000L, RecordingID.date("20000102T030405Z")!!.time)
-        assertNull(RecordingID.date("20000102T030405Z-3f9a0c1d"))
+        // (an id from the bucket carries a suffix: its date is what it starts with)
+        assertEquals(946782245_000L, RecordingID.date("20000102T030405Z-3f9a0c1d")!!.time)
+        assertNull(RecordingID.date("2000-01-02"))
     }
 
     @Test

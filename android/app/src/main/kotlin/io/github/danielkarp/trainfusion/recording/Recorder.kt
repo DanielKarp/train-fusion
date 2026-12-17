@@ -98,7 +98,7 @@ class Recorder(private val app: TrainFusionApp) {
                 val motion = MotionCapture(app, dir)
                 val audio = AudioCapture(app, dir)
                 // the model runs alongside, fed from the same callbacks that write the files
-                val inference = LiveInference(app, inference, now.first)
+                val inference = LiveInference(app, inference, now.first, now.second, motion.deviceMotion)
                 audio.onBuffer = { x, n, t -> inference.audio(x, n, t) }
                 motion.inference = inference
                 try {
@@ -189,9 +189,9 @@ class Recorder(private val app: TrainFusionApp) {
     }
 
     /**
-     * What the model believed when the recording was stopped: the stops it heard, when the
-     * doors opened and closed at each (the start of each chime), and its best guess at the
-     * stations. Null if it never ran.
+     * What the model believed when the recording was stopped: the stops it found, when the
+     * train stood and the doors opened and closed at each (the start of each chime), and its
+     * best guess at the stations. Null if it never ran.
      */
     private fun inferred(): JsonElement {
         val belief = inference.belief ?: return JsonNull
@@ -203,7 +203,8 @@ class Recorder(private val app: TrainFusionApp) {
                 belief.stopLog.forEach { stop ->
                     add(buildJsonObject {
                         put("station", stop.station?.let(::JsonPrimitive) ?: JsonNull)
-                        put("doors_opened_uptime_s", started.first + stop.opened)
+                        put("stopped_uptime_s", started.first + stop.stood)
+                        put("doors_opened_uptime_s", stop.opened?.let { JsonPrimitive(started.first + it) } ?: JsonNull)
                         put("doors_closed_uptime_s", stop.closed?.let { JsonPrimitive(started.first + it) } ?: JsonNull)
                     })
                 }

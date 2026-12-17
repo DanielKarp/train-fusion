@@ -17,25 +17,38 @@ import java.io.InputStream
 class Model(
     val n_stopped: Int,
     val n_v: Int,
+    val n_r: Int,  // regimes: moving states are n_stopped + regime * n_v + speed index
     val dv: Double,
     val v: DoubleArray,  // speed of every state
     val mode: IntArray,  // mode of every state (0 moving, 1...5 the stop cycle)
     val prior: DoubleArray,
-    val transitions: List<DoubleArray>,  // [from, to, probability]
+    /**
+     * [from, to, probability], without the re-anchor: into a second where a door-open
+     * chime is heard, every state also goes straight to that chime's state with
+     * probability `p_reanchor` (and everything else is scaled by 1 - p_reanchor).
+     */
+    val transitions: List<DoubleArray>,
+    val p_reanchor: Double,
     val open_chime_state: Int,
     val close_chime_state: Int,
+    val open_state: Int,  // doors open
     val chime: Map<String, Chime>,
     val chime_edges: DoubleArray,
     val tone: Comb,
+    val steady: Map<String, Steady>,  // "tone", "accel"
     val wheel: Map<String, Comb?>,
     val level: Map<String, Level?>,
     val level_outlier: Double,
     val level_floor: Double,
+    val rumble_live: Map<String, Double>,  // model/emissions.py's RUMBLE_LIVE_*
     val accel: Accel,
+    val along: Map<String, Double>,  // model/along.py's constants
+    val motion: Map<String, Double>,  // features/motion.py's and frames.py's
     val phone: Phone,
     val dsp: DSP,
     val track: Track,
-    val stations: Map<String, Double>,
+    val stations: Map<String, Double>,  // the station layer's constants, and the rule for its stops
+    val patterns: Map<String, Double>,  // model/patterns.py's: turning a schedule into stop patterns
 ) {
     @Serializable class Chime(val log_in: DoubleArray, val log_out: DoubleArray)
 
@@ -48,9 +61,30 @@ class Model(
         val extra: Int,  // extra max-pooling (bins each side) before the lookup
     )
 
-    @Serializable class Comb(val partials: List<Partial>, val z_edges: DoubleArray)
-    @Serializable class Level(val mu: DoubleArray, val sd: Double, val weight: Double)
-    @Serializable class Accel(val sd: Double, val outlier: Double, val sd_outlier: Double)
+    /**
+     * Two partials close enough to collide (the wheel's 1x line and the bogie's wheelbase),
+     * scored together through one 2-D table.
+     */
+    @Serializable
+    class Joint(
+        val bin1: IntArray, val bin2: IntArray,  // per speed state: spectrum bin of each, -1 = off the end
+        val band: IntArray,  // per speed state: first index of `table`
+        val z_edges: DoubleArray,  // prominence bins of this table (coarser than the comb's)
+        val table: List<List<DoubleArray>>,  // [speed band][bin of partial 1][bin of partial 2] log-likelihood ratio
+        val extra1: Int, val extra2: Int,
+    )
+
+    @Serializable class Comb(val partials: List<Partial>, val z_edges: DoubleArray, val joints: List<Joint>? = null)
+
+    @Serializable
+    class Level(
+        val mu: DoubleArray,  // per state
+        val sd: Double, val weight: Double,
+        // an AR(1) residual (the rumble): coefficient, innovation sd, weight
+        val ar_phi: Double? = null, val ar_sd: Double? = null, val ar_weight: Double? = null,
+    )
+
+    @Serializable class Accel(val outlier: Double, val sd_outlier: Double)
 
     @Serializable
     class Phone(val mean: DoubleArray, val sd: DoubleArray, val `switch`: Double)
@@ -61,7 +95,16 @@ class Model(
     class ChimeDSP(
         val nwin: Int, val hop: Int, val db: Float, val min_partials: Int,
         val window: FloatArray, val open: List<Bins>, val close: List<Bins>,
+        val open_veto: List<Bins>,  // a door-open frame doesn't count if all of these are present too
+        val close_fundamental: Bins,  // a door-close frame counts only if this is `fundamental_db` up
+        val fundamental_db: Float,
     )
+
+    /**
+     * What is taken out of a line spectrum before the tables see it: per bin, the mean (or a
+     * percentile) of the excess power over the `window` seconds ending `gap` before.
+     */
+    @Serializable class Steady(val window: Int, val gap: Int, val percentile: Double? = null)
 
     @Serializable
     class LineDSP(
@@ -80,15 +123,26 @@ class Model(
         val vib_sos: List<List<DoubleArray>>,
     )
 
+    /**
+     * One track of one section of the line. Positions on it are metres into the section along
+     * this track, increasing southwards; not comparable with another track's.
+     */
+    @Serializable
+    class Profile(
+        val section: String, val track: String,
+        val station_s: DoubleArray,  // where a train stands at each station
+        val step: Double, val curvature: DoubleArray, val heading_south: DoubleArray,
+    )
+
     @Serializable
     class Track(
-        val stations: List<String>, val station_s: DoubleArray,
-        val step: Double, val curvature: DoubleArray, val heading_south: DoubleArray,
-        val elev_step: Double, val elevation: DoubleArray,
+        val stations: List<String>,  // north to south
+        val profiles: List<Profile>,
+        val south: Int, val north: Int,  // in profiles: the track a train of each direction runs on
         val declination: Double,
     )
 
-    val n: Int get() = n_stopped + n_v
+    val n: Int get() = n_stopped + n_r * n_v
 
     companion object {
         private val json = Json { ignoreUnknownKeys = true }
@@ -101,26 +155,31 @@ class Model(
 /** What the app shows: the model's belief about one second, using only the past. */
 data class Belief(
     var stopLog: List<Stop> = emptyList(),  // oldest first
-    /**
-     * A door-open chime is believed but not yet counted as a stop (that takes about 3 s):
-     * `place`, `stops` and `stopLog` are still about the leg just finished.
-     */
-    var stopPending: Boolean = false,
-    var place: Place? = null,  // null until a door opening has been heard and a station can be named
+    var place: Place? = null,  // null until the first stop, and while no station is likely enough
     var second: Int = 0,  // recording time this belief is about: the latest second that is complete
     var speedMean: Double = 0.0,  // m/s
     var speedSd: Double = 0.0,
-    var acceleration: Double? = null,  // m/s^2: how the believed speed has changed over the last 3 s
+    /** braking, coasting, accelerating at part / at full traction: P(regime | moving) */
+    var regimeP: DoubleArray = DoubleArray(0),
     var speedHist: FloatArray = FloatArray(0),  // P(speed in [k, k+1) m/s), moving states only
     var pStanding: Double = 0.0,
     var modeP: DoubleArray = DoubleArray(0),  // moving, stopped before doors, door-open chime, doors open, door-close chime, stopped after doors
     var phoneP: DoubleArray = DoubleArray(0),  // resting, held, handled
-    var distanceSinceStop: Double = 0.0,  // m, since the last door-open chime (or the start)
-    var stops: Int = 0,
-    var legs: List<Double> = emptyList(),  // m, distance of each completed leg
-    var stations: List<Station> = emptyList(),  // most probable first; empty before the first stop
-    var accelInUse: Boolean = false,  // along-track acceleration is being trusted right now
-    var accelReading: Double? = null,  // m/s^2 along the track as the accelerometer has it (sign and zero applied), when in use
+    var distanceSinceStop: Double = 0.0,  // m, since the latest stop (any, real or not)
+    var stops: Int = 0,  // 0 until a door chime has been heard: before that nothing is shown
+    var legs: List<Double> = emptyList(),  // m, distance into each stop after the first, as measured when it was counted
+    var pReal: Double? = null,  // how likely the latest stop was at a station, given the stops so far
+    var stations: List<Station> = emptyList(),  // where the train last stopped at a station, most probable first; empty before the first stop
+    var patterns: List<Pattern> = emptyList(),  // the station layer's order; before the first stop, the priors
+    var trip: Trip = Trip.NotYetKnown,
+    /**
+     * The trip's stations and when it is scheduled to leave each (Unix s), in travel order,
+     * once there is a trip; else empty.
+     */
+    var schedule: List<Scheduled> = emptyList(),
+    var accelInUse: Boolean = false,  // the direction the train accelerates in is known right now
+    var accelReading: Double? = null,  // m/s^2 along the track as the accelerometer has it (direction and zero applied), when in use
+    var accelDial: AccelDial? = null,  // what the acceleration's tracker believes, once it runs
     /**
      * How strongly the motor tone / the wheel-rotation lines back the believed speed: log
      * likelihood there relative to the average over speeds, averaged over the last few
@@ -134,8 +193,8 @@ data class Belief(
     }
 
     /**
-     * Where the train is, in the terms a rider thinks in: the station it last stopped at,
-     * the next one along, and how far between them it has got.
+     * Where the train is, in the terms a rider thinks in: the station it last stopped at, the
+     * next one along, and how far between them it has got.
      */
     data class Place(
         val last: String,
@@ -148,8 +207,40 @@ data class Belief(
         val alternative: String?,  // the runner-up, as "last → next", when it is a real contender
     )
 
-    /** One station stop, by the leading edge of each door chime (seconds into the recording). */
-    data class Stop(val opened: Int, var closed: Int? = null, var station: String? = null)
+    /**
+     * One stop the station layer was given: the first door chime heard, then each stand
+     * after a run. Times are seconds into the recording.
+     */
+    data class Stop(
+        val at: Int,  // when it was counted (the train had stood for a while by then)
+        val stood: Int,  // when the train started standing
+        var opened: Int? = null,  // the leading edge of the door-open chime, if one was heard
+        var closed: Int? = null,  // ... and of the door-close chime
+        var station: String? = null,  // in the most likely explanation of the stops so far; null: not at a station
+    ) {
+        val id: Int get() = at
+    }
+
+    /** One of the station layer's stop patterns ([StopPattern]) and P(it | the stops so far). */
+    data class Pattern(
+        val name: String,  // model/patterns.py's
+        val route: String,
+        val southbound: Boolean,
+        val isUnknown: Boolean,
+        val p: Double,
+    )
+
+    /** Which scheduled trip the train is ([RideTimetable.trip]), once the position is confident. */
+    sealed interface Trip {
+        data object Missing : Trip  // the timetable has no trips for when the ride started
+        data object NotYetKnown : Trip  // the position isn't confident yet
+        data object UnknownPattern : Trip  // confident, but only the all-stations fallback is a likely stop pattern
+        data object NoneFits : Trip  // confident, but no trip of a likely stop pattern fits the door times
+        data class Named(val name: String) : Trip  // its name, e.g. "101"
+    }
+
+    /** A station of the trip and when it is scheduled to leave it (Unix s). */
+    data class Scheduled(val station: String, val time: Double)
 }
 
 val modeNames = listOf("moving", "stopped, before doors", "door-open chime", "doors open", "door-close chime", "stopped, after doors")

@@ -21,7 +21,7 @@ class InferenceEngineTest {
 
     @Test
     fun hearsADoorOpeningAndCountsItAsAStop() {
-        val engine = InferenceEngine(model)
+        val engine = InferenceEngine(model, deviceMotion = false)  // (no device motion fed)
         val f = engine.features
         val rng = Random(1)
         val beliefs = ArrayList<io.github.danielkarp.trainfusion.core.inference.Belief>()
@@ -47,6 +47,8 @@ class InferenceEngineTest {
         assertEquals("stops; stop log ${last.stopLog}", 1, last.stops)
         assertEquals(1, last.stopLog.size)
         assertTrue("opened at the chime: ${last.stopLog[0].opened}", last.stopLog[0].opened in 19..22)
+        // the first stop is counted once the chime has been heard for a second
+        assertTrue("counted at the chime: ${last.stopLog[0].at}", last.stopLog[0].at in 20..23)
         // the phone is lying still
         assertTrue("resting: ${last.phoneP.toList()}", last.phoneP[0] > 0.9)
         // probabilities are probabilities
